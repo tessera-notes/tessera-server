@@ -8,9 +8,49 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"golang.org/x/crypto/argon2"
 )
+
+// MaxConcurrent caps simultaneous Argon2id runs (64 MiB each), so a burst of
+// logins or sign-ups cannot exhaust the server's memory; others wait.
+const MaxConcurrent = 2
+
+var (
+	slots    = make(chan struct{}, MaxConcurrent)
+	active   atomic.Int32
+	peakMu   sync.Mutex
+	peakSeen int32
+)
+
+func idKey(value, salt []byte) []byte {
+	slots <- struct{}{}
+	n := active.Add(1)
+	peakMu.Lock()
+	if n > peakSeen {
+		peakSeen = n
+	}
+	peakMu.Unlock()
+	defer func() {
+		active.Add(-1)
+		<-slots
+	}()
+	return argon2.IDKey(value, salt, passes, memKiB, threads, keyLen)
+}
+
+func peak() int32 {
+	peakMu.Lock()
+	defer peakMu.Unlock()
+	return peakSeen
+}
+
+func resetPeak() {
+	peakMu.Lock()
+	peakSeen = 0
+	peakMu.Unlock()
+}
 
 const (
 	memKiB  = 64 * 1024
@@ -27,7 +67,7 @@ func Hash(value []byte) string {
 	if _, err := rand.Read(salt); err != nil {
 		panic(err)
 	}
-	return enc.EncodeToString(salt) + "." + enc.EncodeToString(argon2.IDKey(value, salt, passes, memKiB, threads, keyLen))
+	return enc.EncodeToString(salt) + "." + enc.EncodeToString(idKey(value, salt))
 }
 
 // Verify checks value against a Hash result in constant time. An empty or
@@ -45,7 +85,7 @@ func Verify(value []byte, stored string) bool {
 			salt, want = s, w
 		}
 	}
-	got := argon2.IDKey(value, salt, passes, memKiB, threads, keyLen)
+	got := idKey(value, salt)
 	return subtle.ConstantTimeCompare(got, want) == 1 && ok
 }
 

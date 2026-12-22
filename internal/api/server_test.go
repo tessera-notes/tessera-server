@@ -24,13 +24,14 @@ func TestHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	var body struct {
-		OK      bool   `json:"ok"`
-		Version string `json:"version"`
+		OK        bool   `json:"ok"`
+		Version   string `json:"version"`
+		MaxFileMB int64  `json:"maxFileMB"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
-	if res.StatusCode != 200 || !body.OK || body.Version == "" {
+	if res.StatusCode != 200 || !body.OK || body.Version == "" || body.MaxFileMB != 200 {
 		t.Fatalf("bad health: %d %+v", res.StatusCode, body)
 	}
 }

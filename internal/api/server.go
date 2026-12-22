@@ -36,7 +36,7 @@ func New(cfg config.Config, st *store.Store, b blobs.Store) http.Handler {
 	s.routeVaults()
 	s.routeCommits()
 	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version, "maxFileMB": cfg.MaxFileMB})
 	})
 	return cors(s.mux)
 }
