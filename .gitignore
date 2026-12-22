@@ -1,0 +1,4 @@
+data/
+bin/
+/tessera-server
+*.test
