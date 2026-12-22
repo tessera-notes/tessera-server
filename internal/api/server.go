@@ -1,0 +1,70 @@
+// Package api serves the HTTP and WebSocket protocol.
+package api
+
+import (
+	"encoding/json"
+	"log/slog"
+	"net/http"
+
+	"github.com/tessera-notes/tessera-server/internal/auth"
+	"github.com/tessera-notes/tessera-server/internal/blobs"
+	"github.com/tessera-notes/tessera-server/internal/config"
+	"github.com/tessera-notes/tessera-server/internal/store"
+	"github.com/tessera-notes/tessera-server/internal/vaults"
+	"github.com/tessera-notes/tessera-server/internal/version"
+	"github.com/tessera-notes/tessera-server/internal/ws"
+)
+
+// Server holds what every handler needs.
+type Server struct {
+	cfg    config.Config
+	store  *store.Store
+	mux    *http.ServeMux
+	auth   *auth.Service
+	vaults *vaults.Service
+	hub    *ws.Hub
+	log    *slog.Logger
+}
+
+// New builds the HTTP handler.
+func New(cfg config.Config, st *store.Store, b blobs.Store) http.Handler {
+	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), log: slog.Default()}
+	s.auth = auth.New(st, func() string { return cfg.SignupMode })
+	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20)
+	s.hub = ws.NewHub()
+	s.routeAuth()
+	s.routeVaults()
+	s.routeCommits()
+	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version})
+	})
+	return cors(s.mux)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, code string) {
+	writeJSON(w, status, map[string]string{"error": code})
+}
+
+// cors lets the app's renderer and WebView (other origins) call the API.
+// Requests authenticate with bearer tokens, never cookies, so any origin is
+// safe to allow.
+func cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Access-Control-Allow-Origin", "*")
+		if r.Method == http.MethodOptions {
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+			h.Set("Access-Control-Max-Age", "86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}

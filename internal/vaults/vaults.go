@@ -1,0 +1,278 @@
+// Package vaults stores vaults, their signed key records, blobs and the
+// change log. The server stores records and ciphertext as given; it does not
+// interpret or verify them (clients do).
+package vaults
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+
+	"github.com/tessera-notes/tessera-server/internal/blobs"
+	"github.com/tessera-notes/tessera-server/internal/ids"
+	"github.com/tessera-notes/tessera-server/internal/store"
+)
+
+// Errors returned to the API layer.
+var (
+	ErrNotFound   = errors.New("not_found")
+	ErrExists     = errors.New("exists")
+	ErrBadRequest = errors.New("bad_request")
+	ErrForbidden  = errors.New("forbidden")
+	ErrTooLarge   = errors.New("too_large")
+)
+
+// Signed is a record with its signature.
+type Signed struct {
+	Record    json.RawMessage `json:"record"`
+	Signature string          `json:"signature"`
+}
+
+// CreateInput is the body of POST /vaults.
+type CreateInput struct {
+	ID         string `json:"id"`
+	EncName    string `json:"encName"`
+	Membership Signed `json:"membership"`
+	Epoch      Signed `json:"epoch"`
+	Envelope   string `json:"envelope"`
+}
+
+// Service implements vault operations.
+type Service struct {
+	st      *store.Store
+	blobs   blobs.Store
+	maxBlob int64
+}
+
+// New creates the service; maxBlob is the per-file limit in bytes.
+func New(st *store.Store, b blobs.Store, maxBlob int64) *Service {
+	return &Service{st: st, blobs: b, maxBlob: maxBlob}
+}
+
+func isB64(s string, n int) bool {
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	return err == nil && (n == 0 && len(b) > 0 || len(b) == n)
+}
+
+// Role returns the caller's role in a vault, or ErrNotFound for non-members.
+func (s *Service) Role(vaultID, userID string) (string, error) {
+	var role string
+	err := s.st.DB.QueryRow(`SELECT role FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&role)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return role, err
+}
+
+// CanWrite reports whether a role may upload and commit.
+func CanWrite(role string) bool { return role == "owner" || role == "editor" }
+
+// Create stores a new vault with its genesis membership record, first epoch
+// and the creator's envelope; the creator becomes the owner.
+func (s *Service) Create(ctx context.Context, userID string, in CreateInput) error {
+	var m struct {
+		VaultID string  `json:"vaultId"`
+		Version int     `json:"version"`
+		Op      string  `json:"op"`
+		UserID  string  `json:"userId"`
+		Role    string  `json:"role"`
+		Prev    *string `json:"prev"`
+	}
+	var e struct {
+		VaultID string `json:"vaultId"`
+		Epoch   int    `json:"epoch"`
+	}
+	if !ids.Valid(in.ID) || !isB64(in.EncName, 0) || !isB64(in.Envelope, 0) ||
+		!isB64(in.Membership.Signature, 64) || !isB64(in.Epoch.Signature, 64) ||
+		json.Unmarshal(in.Membership.Record, &m) != nil || json.Unmarshal(in.Epoch.Record, &e) != nil ||
+		m.VaultID != in.ID || m.Version != 1 || m.Op != "create" || m.UserID != userID || m.Role != "owner" || m.Prev != nil ||
+		e.VaultID != in.ID || e.Epoch != 1 {
+		return ErrBadRequest
+	}
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM vaults WHERE id = ?`, in.ID).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return ErrExists
+	}
+	now := store.Now()
+	stmts := []struct {
+		q    string
+		args []any
+	}{
+		{`INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES (?,?,?,0,?)`, []any{in.ID, userID, in.EncName, now}},
+		{`INSERT INTO members (vault_id, user_id, role) VALUES (?,?,'owner')`, []any{in.ID, userID}},
+		{`INSERT INTO membership (vault_id, version, record, signature) VALUES (?,1,?,?)`, []any{in.ID, string(in.Membership.Record), in.Membership.Signature}},
+		{`INSERT INTO epochs (vault_id, epoch, record, signature) VALUES (?,1,?,?)`, []any{in.ID, string(in.Epoch.Record), in.Epoch.Signature}},
+		{`INSERT INTO envelopes (vault_id, epoch, user_id, sealed) VALUES (?,1,?,?)`, []any{in.ID, userID, in.Envelope}},
+	}
+	for _, st := range stmts {
+		if _, err := tx.Exec(st.q, st.args...); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// Summary is one entry of GET /vaults.
+type Summary struct {
+	ID      string `json:"id"`
+	EncName string `json:"encName"`
+	Role    string `json:"role"`
+	HeadSeq int64  `json:"headSeq"`
+}
+
+// List returns the vaults the user is a member of.
+func (s *Service) List(userID string) ([]Summary, error) {
+	rows, err := s.st.DB.Query(`SELECT v.id, v.enc_name, m.role, v.head_seq FROM vaults v JOIN members m ON m.vault_id = v.id WHERE m.user_id = ? ORDER BY v.created`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Summary{}
+	for rows.Next() {
+		var v Summary
+		if err := rows.Scan(&v.ID, &v.EncName, &v.Role, &v.HeadSeq); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// VersionedRecord is a membership record in GET /keys.
+type VersionedRecord struct {
+	Version   int             `json:"version"`
+	Record    json.RawMessage `json:"record"`
+	Signature string          `json:"signature"`
+}
+
+// EpochRecord is an epoch record in GET /keys.
+type EpochRecord struct {
+	Epoch     int             `json:"epoch"`
+	Record    json.RawMessage `json:"record"`
+	Signature string          `json:"signature"`
+}
+
+// Envelope is a sealed epoch key for the caller.
+type Envelope struct {
+	Epoch  int    `json:"epoch"`
+	Sealed string `json:"sealed"`
+}
+
+// Keys is the body of GET /keys.
+type Keys struct {
+	Membership []VersionedRecord `json:"membership"`
+	Epochs     []EpochRecord     `json:"epochs"`
+	Envelopes  []Envelope        `json:"envelopes"`
+}
+
+// Keys returns the membership chain, epochs and the caller's envelopes.
+func (s *Service) Keys(vaultID, userID string) (Keys, error) {
+	if _, err := s.Role(vaultID, userID); err != nil {
+		return Keys{}, err
+	}
+	k := Keys{Membership: []VersionedRecord{}, Epochs: []EpochRecord{}, Envelopes: []Envelope{}}
+	rows, err := s.st.DB.Query(`SELECT version, record, signature FROM membership WHERE vault_id = ? ORDER BY version`, vaultID)
+	if err != nil {
+		return k, err
+	}
+	for rows.Next() {
+		var r VersionedRecord
+		var rec string
+		if err := rows.Scan(&r.Version, &rec, &r.Signature); err != nil {
+			rows.Close()
+			return k, err
+		}
+		r.Record = json.RawMessage(rec)
+		k.Membership = append(k.Membership, r)
+	}
+	rows.Close()
+	rows, err = s.st.DB.Query(`SELECT epoch, record, signature FROM epochs WHERE vault_id = ? ORDER BY epoch`, vaultID)
+	if err != nil {
+		return k, err
+	}
+	for rows.Next() {
+		var r EpochRecord
+		var rec string
+		if err := rows.Scan(&r.Epoch, &rec, &r.Signature); err != nil {
+			rows.Close()
+			return k, err
+		}
+		r.Record = json.RawMessage(rec)
+		k.Epochs = append(k.Epochs, r)
+	}
+	rows.Close()
+	rows, err = s.st.DB.Query(`SELECT epoch, sealed FROM envelopes WHERE vault_id = ? AND user_id = ? ORDER BY epoch`, vaultID, userID)
+	if err != nil {
+		return k, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var e Envelope
+		if err := rows.Scan(&e.Epoch, &e.Sealed); err != nil {
+			return k, err
+		}
+		k.Envelopes = append(k.Envelopes, e)
+	}
+	return k, rows.Err()
+}
+
+// PutBlob stores an encrypted blob for a writing member.
+func (s *Service) PutBlob(vaultID, userID, blobID string, r io.Reader) (int64, error) {
+	role, err := s.Role(vaultID, userID)
+	if err != nil {
+		return 0, err
+	}
+	if !ids.Valid(blobID) {
+		return 0, ErrBadRequest
+	}
+	if !CanWrite(role) {
+		return 0, ErrForbidden
+	}
+	var n int
+	if err := s.st.DB.QueryRow(`SELECT COUNT(*) FROM blobs WHERE vault_id = ? AND id = ?`, vaultID, blobID).Scan(&n); err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		return 0, ErrExists
+	}
+	size, err := s.blobs.Put(vaultID, blobID, r, s.maxBlob)
+	switch {
+	case errors.Is(err, blobs.ErrTooLarge):
+		return 0, ErrTooLarge
+	case errors.Is(err, blobs.ErrExists):
+		return 0, ErrExists
+	case err != nil:
+		return 0, err
+	}
+	if _, err := s.st.DB.Exec(`INSERT INTO blobs (vault_id, id, size, created) VALUES (?,?,?,?)`, vaultID, blobID, size, store.Now()); err != nil {
+		_ = s.blobs.Delete(vaultID, blobID)
+		return 0, err
+	}
+	return size, nil
+}
+
+// OpenBlob returns a blob's bytes to any member.
+func (s *Service) OpenBlob(vaultID, userID, blobID string) (io.ReadCloser, error) {
+	if _, err := s.Role(vaultID, userID); err != nil {
+		return nil, err
+	}
+	if !ids.Valid(blobID) {
+		return nil, ErrBadRequest
+	}
+	rc, err := s.blobs.Open(vaultID, blobID)
+	if errors.Is(err, blobs.ErrNotFound) {
+		return nil, ErrNotFound
+	}
+	return rc, err
+}

@@ -1,0 +1,109 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+
+	"github.com/tessera-notes/tessera-server/internal/auth"
+)
+
+const maxJSON = 1 << 20
+
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSON)
+	return readJSONNoLimit(w, r, v)
+}
+
+func readJSONNoLimit(w http.ResponseWriter, r *http.Request, v any) bool {
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request")
+		return false
+	}
+	return true
+}
+
+func (s *Server) routeAuth() {
+	s.mux.HandleFunc("POST /api/v1/auth/prelogin", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Email string `json:"email"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		salt, kdf, err := s.auth.Prelogin(in.Email)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"kdfSalt": salt, "kdf": kdf})
+	})
+	s.mux.HandleFunc("POST /api/v1/auth/signup", func(w http.ResponseWriter, r *http.Request) {
+		var in auth.SignupInput
+		if !readJSON(w, r, &in) {
+			return
+		}
+		sess, admin, err := s.auth.Signup(r.Context(), in)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"token": sess.Token, "userId": sess.UserID, "deviceId": sess.DeviceID, "isAdmin": admin})
+	})
+	s.mux.HandleFunc("POST /api/v1/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Email   string      `json:"email"`
+			AuthKey string      `json:"authKey"`
+			Device  auth.Device `json:"device"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		res, err := s.auth.Login(r.Context(), in.Email, in.AuthKey, in.Device)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.auth.Logout(session(r)); err != nil {
+			s.fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	s.mux.HandleFunc("POST /api/v1/auth/password", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		var in auth.PasswordInput
+		if !readJSON(w, r, &in) {
+			return
+		}
+		if err := s.auth.ChangePassword(r.Context(), session(r), in); err != nil {
+			s.fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	s.mux.HandleFunc("GET /api/v1/me", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		u, err := s.auth.Me(session(r))
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, 200, u)
+	}))
+	s.mux.HandleFunc("GET /api/v1/devices", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		d, err := s.auth.Devices(session(r))
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, 200, d)
+	}))
+	s.mux.HandleFunc("DELETE /api/v1/devices/{id}", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.auth.DeleteDevice(session(r), r.PathValue("id")); err != nil {
+			s.fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+}

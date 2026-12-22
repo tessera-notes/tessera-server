@@ -1,0 +1,56 @@
+// Package secret hashes and checks secrets the server must never store in
+// plain form: client auth keys, recovery proofs, the setup code and tokens.
+package secret
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"strings"
+
+	"golang.org/x/crypto/argon2"
+)
+
+const (
+	memKiB  = 64 * 1024
+	passes  = 1
+	threads = 4
+	keyLen  = 32
+)
+
+var enc = base64.RawURLEncoding
+
+// Hash returns "salt.hash" with Argon2id (64 MiB, 1 pass, 4 threads).
+func Hash(value []byte) string {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		panic(err)
+	}
+	return enc.EncodeToString(salt) + "." + enc.EncodeToString(argon2.IDKey(value, salt, passes, memKiB, threads, keyLen))
+}
+
+// Verify checks value against a Hash result in constant time. An empty or
+// malformed stored value still costs one Argon2id run, so timing does not
+// reveal whether an account exists.
+func Verify(value []byte, stored string) bool {
+	salt, want := make([]byte, 16), make([]byte, keyLen)
+	parts := strings.SplitN(stored, ".", 2)
+	ok := len(parts) == 2
+	if ok {
+		s, err1 := enc.DecodeString(parts[0])
+		w, err2 := enc.DecodeString(parts[1])
+		ok = err1 == nil && err2 == nil && len(s) == 16 && len(w) == keyLen
+		if ok {
+			salt, want = s, w
+		}
+	}
+	got := argon2.IDKey(value, salt, passes, memKiB, threads, keyLen)
+	return subtle.ConstantTimeCompare(got, want) == 1 && ok
+}
+
+// TokenHash is the stored form of a session token: SHA-256, base64url.
+func TokenHash(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return enc.EncodeToString(sum[:])
+}

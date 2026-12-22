@@ -1,0 +1,189 @@
+package vaults
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+
+	"github.com/tessera-notes/tessera-server/internal/ids"
+	"github.com/tessera-notes/tessera-server/internal/store"
+)
+
+// MaxBatch is the most changes one commit request may carry.
+const MaxBatch = 500
+
+// ChangeInput is one item of POST /commit.
+type ChangeInput struct {
+	FileID            string  `json:"fileId"`
+	BaseVersion       int64   `json:"baseVersion"`
+	Epoch             int64   `json:"epoch"`
+	Deleted           bool    `json:"deleted"`
+	Meta              string  `json:"meta"`
+	ContentBlobID     *string `json:"contentBlobId"`
+	MembershipVersion int64   `json:"membershipVersion"`
+	Signature         string  `json:"signature"`
+}
+
+// Result is the outcome of one item.
+type Result struct {
+	FileID         string `json:"fileId"`
+	OK             bool   `json:"ok"`
+	Seq            int64  `json:"seq,omitempty"`
+	Version        int64  `json:"version,omitempty"`
+	CurrentVersion *int64 `json:"currentVersion,omitempty"`
+	Error          string `json:"error,omitempty"`
+}
+
+func (c ChangeInput) valid() bool {
+	return ids.Valid(c.FileID) && c.BaseVersion >= 0 && c.Epoch >= 1 && c.MembershipVersion >= 1 &&
+		isB64(c.Meta, 0) && len(c.Meta) <= 64*1024 && isB64(c.Signature, 64) &&
+		(c.ContentBlobID == nil || ids.Valid(*c.ContentBlobID))
+}
+
+// Commit applies each change on its own, in order. Accepted changes are
+// returned with their seq; published lists (vault, seq) to announce.
+func (s *Service) Commit(ctx context.Context, vaultID, userID, deviceID string, changes []ChangeInput) ([]Result, int64, error) {
+	role, err := s.Role(vaultID, userID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(changes) == 0 || len(changes) > MaxBatch {
+		return nil, 0, ErrBadRequest
+	}
+	for _, c := range changes {
+		if !c.valid() {
+			return nil, 0, ErrBadRequest
+		}
+	}
+	results := make([]Result, 0, len(changes))
+	var head int64
+	for _, c := range changes {
+		if !CanWrite(role) {
+			results = append(results, Result{FileID: c.FileID, Error: "forbidden"})
+			continue
+		}
+		r, seq, err := s.commitOne(ctx, vaultID, userID, deviceID, c)
+		if err != nil {
+			return nil, 0, err
+		}
+		if seq > head {
+			head = seq
+		}
+		results = append(results, r)
+	}
+	return results, head, nil
+}
+
+func (s *Service) commitOne(ctx context.Context, vaultID, userID, deviceID string, c ChangeInput) (Result, int64, error) {
+	res := Result{FileID: c.FileID}
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return res, 0, err
+	}
+	defer tx.Rollback()
+	var current int64
+	err = tx.QueryRow(`SELECT version FROM files WHERE vault_id = ? AND file_id = ?`, vaultID, c.FileID).Scan(&current)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return res, 0, err
+	}
+	if c.BaseVersion != current {
+		res.Error, res.CurrentVersion = "stale", &current
+		return res, 0, nil
+	}
+	var size int64
+	if c.ContentBlobID != nil {
+		err := tx.QueryRow(`SELECT size FROM blobs WHERE vault_id = ? AND id = ?`, vaultID, *c.ContentBlobID).Scan(&size)
+		if errors.Is(err, sql.ErrNoRows) {
+			res.Error = "missing_blob"
+			return res, 0, nil
+		}
+		if err != nil {
+			return res, 0, err
+		}
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM epochs WHERE vault_id = ? AND epoch = ?`, vaultID, c.Epoch).Scan(&n); err != nil {
+		return res, 0, err
+	}
+	if n == 0 {
+		res.Error = "bad_epoch"
+		return res, 0, nil
+	}
+	var seq int64
+	if err := tx.QueryRow(`UPDATE vaults SET head_seq = head_seq + 1 WHERE id = ? RETURNING head_seq`, vaultID).Scan(&seq); err != nil {
+		return res, 0, err
+	}
+	version := current + 1
+	if _, err := tx.Exec(`INSERT INTO changes (vault_id, seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, content_size, device_id, user_id, membership_version, signature, time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		vaultID, seq, c.FileID, version, c.BaseVersion, c.Epoch, c.Deleted, c.Meta, c.ContentBlobID, size, deviceID, userID, c.MembershipVersion, c.Signature, store.Now()); err != nil {
+		return res, 0, err
+	}
+	if _, err := tx.Exec(`INSERT INTO files (vault_id, file_id, version) VALUES (?,?,?) ON CONFLICT(vault_id, file_id) DO UPDATE SET version = excluded.version`, vaultID, c.FileID, version); err != nil {
+		return res, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return res, 0, err
+	}
+	res.OK, res.Seq, res.Version = true, seq, version
+	return res, seq, nil
+}
+
+// Change is one entry of GET /changes.
+type Change struct {
+	Seq               int64   `json:"seq"`
+	FileID            string  `json:"fileId"`
+	Version           int64   `json:"version"`
+	BaseVersion       int64   `json:"baseVersion"`
+	Epoch             int64   `json:"epoch"`
+	Deleted           bool    `json:"deleted"`
+	Meta              string  `json:"meta"`
+	ContentBlobID     *string `json:"contentBlobId"`
+	ContentSize       int64   `json:"contentSize"`
+	DeviceID          string  `json:"deviceId"`
+	UserID            string  `json:"userId"`
+	MembershipVersion int64   `json:"membershipVersion"`
+	Signature         string  `json:"signature"`
+	Time              int64   `json:"time"`
+}
+
+// Changes returns up to limit changes after since, and the vault's head seq.
+func (s *Service) Changes(vaultID, userID string, since int64, limit int) ([]Change, int64, error) {
+	if _, err := s.Role(vaultID, userID); err != nil {
+		return nil, 0, err
+	}
+	if since < 0 || limit < 1 {
+		return nil, 0, ErrBadRequest
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	var head int64
+	if err := s.st.DB.QueryRow(`SELECT head_seq FROM vaults WHERE id = ?`, vaultID).Scan(&head); err != nil {
+		return nil, 0, err
+	}
+	rows, err := s.st.DB.Query(`SELECT seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, content_size, device_id, user_id, membership_version, signature, time FROM changes WHERE vault_id = ? AND seq > ? ORDER BY seq LIMIT ?`, vaultID, since, limit)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	out := []Change{}
+	for rows.Next() {
+		var c Change
+		if err := rows.Scan(&c.Seq, &c.FileID, &c.Version, &c.BaseVersion, &c.Epoch, &c.Deleted, &c.Meta, &c.ContentBlobID, &c.ContentSize, &c.DeviceID, &c.UserID, &c.MembershipVersion, &c.Signature, &c.Time); err != nil {
+			return nil, 0, err
+		}
+		out = append(out, c)
+	}
+	return out, head, rows.Err()
+}
+
+// MemberVaults filters vault ids to those the user belongs to.
+func (s *Service) MemberVaults(userID string, vaultIDs []string) []string {
+	out := []string{}
+	for _, v := range vaultIDs {
+		if _, err := s.Role(v, userID); err == nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
