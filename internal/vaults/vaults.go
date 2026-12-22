@@ -67,6 +67,20 @@ func (s *Service) Role(vaultID, userID string) (string, error) {
 	return role, err
 }
 
+// Access returns the caller's role and status ("active" or "pending") in a
+// vault, or ErrNotFound for non-members.
+func (s *Service) Access(vaultID, userID string) (role, status string, err error) {
+	err = s.st.DB.QueryRow(`SELECT role, status FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&role, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	return role, status, err
+}
+
+// mayWrite reports whether a member may upload and commit: owners and
+// editors, once active.
+func mayWrite(role, status string) bool { return status == "active" && CanWrite(role) }
+
 // CanWrite reports whether a role may upload and commit.
 func CanWrite(role string) bool { return role == "owner" || role == "editor" }
 
@@ -128,12 +142,13 @@ type Summary struct {
 	ID      string `json:"id"`
 	EncName string `json:"encName"`
 	Role    string `json:"role"`
+	Status  string `json:"status"`
 	HeadSeq int64  `json:"headSeq"`
 }
 
 // List returns the vaults the user is a member of.
 func (s *Service) List(userID string) ([]Summary, error) {
-	rows, err := s.st.DB.Query(`SELECT v.id, v.enc_name, m.role, v.head_seq FROM vaults v JOIN members m ON m.vault_id = v.id WHERE m.user_id = ? ORDER BY v.created`, userID)
+	rows, err := s.st.DB.Query(`SELECT v.id, v.enc_name, m.role, m.status, v.head_seq FROM vaults v JOIN members m ON m.vault_id = v.id WHERE m.user_id = ? ORDER BY v.created`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +156,7 @@ func (s *Service) List(userID string) ([]Summary, error) {
 	out := []Summary{}
 	for rows.Next() {
 		var v Summary
-		if err := rows.Scan(&v.ID, &v.EncName, &v.Role, &v.HeadSeq); err != nil {
+		if err := rows.Scan(&v.ID, &v.EncName, &v.Role, &v.Status, &v.HeadSeq); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -174,6 +189,13 @@ type Keys struct {
 	Membership []VersionedRecord `json:"membership"`
 	Epochs     []EpochRecord     `json:"epochs"`
 	Envelopes  []Envelope        `json:"envelopes"`
+	Grants     []GrantRecord     `json:"grants"`
+}
+
+// GrantRecord is a grant in GET /keys.
+type GrantRecord struct {
+	Record    json.RawMessage `json:"record"`
+	Signature string          `json:"signature"`
 }
 
 // Keys returns the membership chain, epochs and the caller's envelopes.
@@ -181,7 +203,7 @@ func (s *Service) Keys(vaultID, userID string) (Keys, error) {
 	if _, err := s.Role(vaultID, userID); err != nil {
 		return Keys{}, err
 	}
-	k := Keys{Membership: []VersionedRecord{}, Epochs: []EpochRecord{}, Envelopes: []Envelope{}}
+	k := Keys{Membership: []VersionedRecord{}, Epochs: []EpochRecord{}, Envelopes: []Envelope{}, Grants: []GrantRecord{}}
 	rows, err := s.st.DB.Query(`SELECT version, record, signature FROM membership WHERE vault_id = ? ORDER BY version`, vaultID)
 	if err != nil {
 		return k, err
@@ -216,27 +238,46 @@ func (s *Service) Keys(vaultID, userID string) (Keys, error) {
 	if err != nil {
 		return k, err
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var e Envelope
 		if err := rows.Scan(&e.Epoch, &e.Sealed); err != nil {
+			rows.Close()
 			return k, err
 		}
 		k.Envelopes = append(k.Envelopes, e)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return k, err
+	}
+	rows.Close()
+	rows, err = s.st.DB.Query(`SELECT record, signature FROM grants WHERE vault_id = ? AND user_id = ?`, vaultID, userID)
+	if err != nil {
+		return k, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var g GrantRecord
+		var rec string
+		if err := rows.Scan(&rec, &g.Signature); err != nil {
+			return k, err
+		}
+		g.Record = json.RawMessage(rec)
+		k.Grants = append(k.Grants, g)
 	}
 	return k, rows.Err()
 }
 
 // PutBlob stores an encrypted blob for a writing member.
 func (s *Service) PutBlob(vaultID, userID, blobID string, r io.Reader) (int64, error) {
-	role, err := s.Role(vaultID, userID)
+	role, status, err := s.Access(vaultID, userID)
 	if err != nil {
 		return 0, err
 	}
 	if !ids.Valid(blobID) {
 		return 0, ErrBadRequest
 	}
-	if !CanWrite(role) {
+	if !mayWrite(role, status) {
 		return 0, ErrForbidden
 	}
 	var n int

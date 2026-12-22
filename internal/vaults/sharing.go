@@ -1,0 +1,333 @@
+package vaults
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+
+	"github.com/tessera-notes/tessera-server/internal/ids"
+)
+
+// Errors for the sharing records.
+var (
+	ErrStale         = errors.New("stale")
+	ErrAlreadyMember = errors.New("already_member")
+)
+
+// UserEnvelope is a sealed epoch key for one user, sent with a new epoch.
+type UserEnvelope struct {
+	UserID string `json:"userId"`
+	Sealed string `json:"sealed"`
+}
+
+// Member is one entry of GET /members.
+type Member struct {
+	UserID string `json:"userId"`
+	Email  string `json:"email"`
+	Role   string `json:"role"`
+	Status string `json:"status"`
+}
+
+// ownerTx checks, inside tx, that userID is a member and the current owner.
+func ownerTx(tx *sql.Tx, vaultID, userID string) error {
+	var owner string
+	if err := tx.QueryRow(`SELECT owner_id FROM vaults WHERE id = ?`, vaultID).Scan(&owner); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	if owner != userID {
+		return ErrForbidden
+	}
+	return nil
+}
+
+type memberRecord struct {
+	VaultID    string  `json:"vaultId"`
+	Version    int     `json:"version"`
+	Prev       *string `json:"prev"`
+	Op         string  `json:"op"`
+	UserID     string  `json:"userId"`
+	Role       string  `json:"role"`
+	BoxPublic  string  `json:"boxPublic"`
+	SignPublic string  `json:"signPublic"`
+}
+
+// AppendMembership stores the next membership record and updates members and
+// the vault owner from it. The server does not verify the signature or the
+// prev hash (clients do); it checks the structural rules.
+func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, version int, record json.RawMessage, sig string) error {
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := ownerTx(tx, vaultID, userID); err != nil {
+		return err
+	}
+	var m memberRecord
+	if !isB64(sig, 64) || json.Unmarshal(record, &m) != nil || m.VaultID != vaultID || m.Version != version ||
+		!ids.Valid(m.UserID) || m.Prev == nil || *m.Prev == "" {
+		return ErrBadRequest
+	}
+	var head int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(version), 0) FROM membership WHERE vault_id = ?`, vaultID).Scan(&head); err != nil {
+		return err
+	}
+	if version != head+1 {
+		return ErrStale
+	}
+	var role, status string
+	err = tx.QueryRow(`SELECT role, status FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, m.UserID).Scan(&role, &status)
+	exists := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	switch m.Op {
+	case "add":
+		if m.Role != "editor" && m.Role != "reader" {
+			return ErrBadRequest
+		}
+		if exists && status == "active" {
+			return ErrAlreadyMember
+		}
+		if exists {
+			_, err = tx.Exec(`UPDATE members SET role = ?, status = 'active' WHERE vault_id = ? AND user_id = ?`, m.Role, vaultID, m.UserID)
+		} else {
+			// Task 3 requires a pending row; until invites exist the
+			// owner may add any registered user directly.
+			var n int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE id = ?`, m.UserID).Scan(&n); err != nil {
+				return err
+			}
+			if n == 0 {
+				return ErrNotFound
+			}
+			_, err = tx.Exec(`INSERT INTO members (vault_id, user_id, role, status) VALUES (?,?,?,'active')`, vaultID, m.UserID, m.Role)
+		}
+	case "role":
+		if m.Role != "editor" && m.Role != "reader" {
+			return ErrBadRequest
+		}
+		if !exists || status != "active" || role == "owner" {
+			return ErrBadRequest
+		}
+		if err := sameKeys(tx, vaultID, m); err != nil {
+			return err
+		}
+		_, err = tx.Exec(`UPDATE members SET role = ? WHERE vault_id = ? AND user_id = ?`, m.Role, vaultID, m.UserID)
+	case "remove":
+		if !exists || role == "owner" {
+			return ErrBadRequest
+		}
+		if err := sameKeys(tx, vaultID, m); err != nil {
+			return err
+		}
+		for _, q := range []string{
+			`DELETE FROM members WHERE vault_id = ? AND user_id = ?`,
+			`DELETE FROM envelopes WHERE vault_id = ? AND user_id = ?`,
+			`DELETE FROM grants WHERE vault_id = ? AND user_id = ?`,
+		} {
+			if _, err = tx.Exec(q, vaultID, m.UserID); err != nil {
+				return err
+			}
+		}
+	case "transfer":
+		if m.Role != "owner" || !exists || status != "active" || role != "editor" {
+			return ErrBadRequest
+		}
+		if err := sameKeys(tx, vaultID, m); err != nil {
+			return err
+		}
+		for _, q := range []struct {
+			q    string
+			args []any
+		}{
+			{`UPDATE members SET role = 'editor' WHERE vault_id = ? AND user_id = ?`, []any{vaultID, userID}},
+			{`UPDATE members SET role = 'owner' WHERE vault_id = ? AND user_id = ?`, []any{vaultID, m.UserID}},
+			{`UPDATE vaults SET owner_id = ? WHERE id = ?`, []any{m.UserID, vaultID}},
+		} {
+			if _, err = tx.Exec(q.q, q.args...); err != nil {
+				return err
+			}
+		}
+	default:
+		return ErrBadRequest
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO membership (vault_id, version, record, signature) VALUES (?,?,?,?)`, vaultID, version, string(record), sig); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// sameKeys requires the record's keys to equal those in the user's earlier
+// records in the chain.
+func sameKeys(tx *sql.Tx, vaultID string, m memberRecord) error {
+	rows, err := tx.Query(`SELECT record FROM membership WHERE vault_id = ? ORDER BY version`, vaultID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec string
+		var prior memberRecord
+		if err := rows.Scan(&rec); err != nil {
+			return err
+		}
+		if json.Unmarshal([]byte(rec), &prior) != nil || prior.UserID != m.UserID || prior.BoxPublic == "" {
+			continue
+		}
+		if prior.BoxPublic != m.BoxPublic || prior.SignPublic != m.SignPublic {
+			return ErrBadRequest
+		}
+	}
+	return rows.Err()
+}
+
+// AppendEpoch stores the next epoch record with the envelopes created for it.
+func (s *Service) AppendEpoch(ctx context.Context, vaultID, userID string, epoch int, record json.RawMessage, sig string, envs []UserEnvelope) error {
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := ownerTx(tx, vaultID, userID); err != nil {
+		return err
+	}
+	var e struct {
+		VaultID           string `json:"vaultId"`
+		Epoch             int    `json:"epoch"`
+		MembershipVersion *int   `json:"membershipVersion"`
+	}
+	if !isB64(sig, 64) || json.Unmarshal(record, &e) != nil || e.VaultID != vaultID || e.Epoch != epoch {
+		return ErrBadRequest
+	}
+	for _, v := range envs {
+		if !isB64(v.Sealed, 0) {
+			return ErrBadRequest
+		}
+	}
+	var max int
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(epoch), 0) FROM epochs WHERE vault_id = ?`, vaultID).Scan(&max); err != nil {
+		return err
+	}
+	if epoch != max+1 {
+		return ErrStale
+	}
+	var last string
+	if err := tx.QueryRow(`SELECT record FROM epochs WHERE vault_id = ? AND epoch = ?`, vaultID, max).Scan(&last); err != nil {
+		return err
+	}
+	var prev struct {
+		MembershipVersion *int `json:"membershipVersion"`
+	}
+	if err := json.Unmarshal([]byte(last), &prev); err != nil {
+		return err
+	}
+	if orOne(e.MembershipVersion) < orOne(prev.MembershipVersion) {
+		return ErrBadRequest
+	}
+	if _, err := tx.Exec(`INSERT INTO epochs (vault_id, epoch, record, signature) VALUES (?,?,?,?)`, vaultID, epoch, string(record), sig); err != nil {
+		return err
+	}
+	for _, v := range envs {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, v.UserID).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrBadRequest
+		}
+		if _, err := tx.Exec(`INSERT INTO envelopes (vault_id, epoch, user_id, sealed) VALUES (?,?,?,?) ON CONFLICT(vault_id, epoch, user_id) DO UPDATE SET sealed = excluded.sealed`, vaultID, epoch, v.UserID, v.Sealed); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func orOne(p *int) int {
+	if p == nil {
+		return 1
+	}
+	return *p
+}
+
+// PutGrant stores a user's grant record and replaces that user's envelopes
+// for the listed epochs.
+func (s *Service) PutGrant(ctx context.Context, vaultID, ownerID, userID string, record json.RawMessage, sig string, envs []Envelope) error {
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := ownerTx(tx, vaultID, ownerID); err != nil {
+		return err
+	}
+	var g struct {
+		VaultID string `json:"vaultId"`
+		UserID  string `json:"userId"`
+	}
+	if !isB64(sig, 64) || json.Unmarshal(record, &g) != nil || g.VaultID != vaultID || g.UserID != userID {
+		return ErrBadRequest
+	}
+	for _, e := range envs {
+		if !isB64(e.Sealed, 0) {
+			return ErrBadRequest
+		}
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&n); err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrNotFound
+	}
+	for _, e := range envs {
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM epochs WHERE vault_id = ? AND epoch = ?`, vaultID, e.Epoch).Scan(&n); err != nil {
+			return err
+		}
+		if n == 0 {
+			return ErrBadRequest
+		}
+		if _, err := tx.Exec(`INSERT INTO envelopes (vault_id, epoch, user_id, sealed) VALUES (?,?,?,?) ON CONFLICT(vault_id, epoch, user_id) DO UPDATE SET sealed = excluded.sealed`, vaultID, e.Epoch, userID, e.Sealed); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT INTO grants (vault_id, user_id, record, signature) VALUES (?,?,?,?) ON CONFLICT(vault_id, user_id) DO UPDATE SET record = excluded.record, signature = excluded.signature`, vaultID, userID, string(record), sig); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Members lists a vault's members, for any member including pending ones.
+func (s *Service) Members(vaultID, userID string) ([]Member, error) {
+	if _, _, err := s.Access(vaultID, userID); err != nil {
+		return nil, err
+	}
+	rows, err := s.st.DB.Query(`SELECT m.user_id, u.email, m.role, m.status FROM members m JOIN users u ON u.id = m.user_id WHERE m.vault_id = ? ORDER BY (m.role = 'owner') DESC, u.email`, vaultID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Member{}
+	for rows.Next() {
+		var m Member
+		if err := rows.Scan(&m.UserID, &m.Email, &m.Role, &m.Status); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}

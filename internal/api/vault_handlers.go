@@ -19,6 +19,10 @@ func vaultErr(err error) error {
 		return errBadRequest
 	case errors.Is(err, vaults.ErrForbidden):
 		return errForbidden
+	case errors.Is(err, vaults.ErrStale):
+		return errStale
+	case errors.Is(err, vaults.ErrAlreadyMember):
+		return errAlreadyMember
 	case errors.Is(err, vaults.ErrTooLarge):
 		return errTooLarge
 	}

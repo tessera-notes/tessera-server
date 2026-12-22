@@ -43,7 +43,7 @@ func (c ChangeInput) valid() bool {
 // Commit applies each change on its own, in order. Accepted changes are
 // returned with their seq; published lists (vault, seq) to announce.
 func (s *Service) Commit(ctx context.Context, vaultID, userID, deviceID string, changes []ChangeInput) ([]Result, int64, error) {
-	role, err := s.Role(vaultID, userID)
+	role, status, err := s.Access(vaultID, userID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -58,7 +58,7 @@ func (s *Service) Commit(ctx context.Context, vaultID, userID, deviceID string, 
 	results := make([]Result, 0, len(changes))
 	var head int64
 	for _, c := range changes {
-		if !CanWrite(role) {
+		if !mayWrite(role, status) {
 			results = append(results, Result{FileID: c.FileID, Error: "forbidden"})
 			continue
 		}
