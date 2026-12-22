@@ -20,3 +20,8 @@ CREATE TABLE invites (
   created INTEGER NOT NULL
 );
 CREATE INDEX invites_vault ON invites (vault_id);
+CREATE TABLE keyrings (
+  user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL,
+  data TEXT NOT NULL
+);

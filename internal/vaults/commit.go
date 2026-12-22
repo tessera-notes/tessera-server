@@ -194,3 +194,57 @@ func (s *Service) MemberVaults(userID string, vaultIDs []string) []string {
 	}
 	return out
 }
+
+// Versions returns every change row of one file, oldest first. Any member,
+// pending ones included, may read it. An unknown file gives an empty list.
+func (s *Service) Versions(vaultID, userID, fileID string) ([]Change, error) {
+	if _, err := s.Role(vaultID, userID); err != nil {
+		return nil, err
+	}
+	if !ids.Valid(fileID) {
+		return nil, ErrBadRequest
+	}
+	rows, err := s.st.DB.Query(`SELECT seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, content_size, device_id, user_id, membership_version, signature, time FROM changes WHERE vault_id = ? AND file_id = ? ORDER BY version, seq`, vaultID, fileID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Change{}
+	for rows.Next() {
+		var c Change
+		if err := rows.Scan(&c.Seq, &c.FileID, &c.Version, &c.BaseVersion, &c.Epoch, &c.Deleted, &c.Meta, &c.ContentBlobID, &c.ContentSize, &c.DeviceID, &c.UserID, &c.MembershipVersion, &c.Signature, &c.Time); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// DeletedFile is one entry of GET /deleted.
+type DeletedFile struct {
+	FileID  string `json:"fileId"`
+	Version int64  `json:"version"`
+	Seq     int64  `json:"seq"`
+}
+
+// Deleted lists the files whose current version is a deletion, with the seq
+// of the deleting change, ordered by seq.
+func (s *Service) Deleted(vaultID, userID string) ([]DeletedFile, error) {
+	if _, err := s.Role(vaultID, userID); err != nil {
+		return nil, err
+	}
+	rows, err := s.st.DB.Query(`SELECT f.file_id, f.version, c.seq FROM files f JOIN changes c ON c.vault_id = f.vault_id AND c.file_id = f.file_id AND c.version = f.version WHERE f.vault_id = ? AND c.deleted = 1 ORDER BY c.seq`, vaultID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DeletedFile{}
+	for rows.Next() {
+		var d DeletedFile
+		if err := rows.Scan(&d.FileID, &d.Version, &d.Seq); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
