@@ -54,7 +54,7 @@ func New(st *store.Store, b blobs.Store, maxBlob int64) *Service {
 
 func isB64(s string, n int) bool {
 	b, err := base64.RawURLEncoding.DecodeString(s)
-	return err == nil && (n == 0 && len(b) > 0 || len(b) == n)
+	return err == nil && (n == 0 && len(b) > 0 || n > 0 && len(b) == n)
 }
 
 // Role returns the caller's role in a vault, or ErrNotFound for non-members.
@@ -80,6 +80,16 @@ func (s *Service) Access(vaultID, userID string) (role, status string, err error
 // mayWrite reports whether a member may upload and commit: owners and
 // editors, once active.
 func mayWrite(role, status string) bool { return status == "active" && CanWrite(role) }
+
+// mayWriteTx is mayWrite for the caller's current row, read inside tx.
+func mayWriteTx(tx *sql.Tx, vaultID, userID string) (bool, error) {
+	var role, status string
+	err := tx.QueryRow(`SELECT role, status FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&role, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && mayWrite(role, status), err
+}
 
 // CanWrite reports whether a role may upload and commit.
 func CanWrite(role string) bool { return role == "owner" || role == "editor" }
@@ -296,7 +306,8 @@ func (s *Service) PutBlob(vaultID, userID, blobID string, r io.Reader) (int64, e
 	case err != nil:
 		return 0, err
 	}
-	if _, err := s.st.DB.Exec(`INSERT INTO blobs (vault_id, id, size, created) VALUES (?,?,?,?)`, vaultID, blobID, size, store.Now()); err != nil {
+	// The upload took time; check again that the caller may still write.
+	if err := s.recordBlob(vaultID, userID, blobID, size); err != nil {
 		_ = s.blobs.Delete(vaultID, blobID)
 		return 0, err
 	}
@@ -316,4 +327,21 @@ func (s *Service) OpenBlob(vaultID, userID, blobID string) (io.ReadCloser, error
 		return nil, ErrNotFound
 	}
 	return rc, err
+}
+
+func (s *Service) recordBlob(vaultID, userID, blobID string, size int64) error {
+	tx, err := s.st.DB.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if ok, err := mayWriteTx(tx, vaultID, userID); err != nil {
+		return err
+	} else if !ok {
+		return ErrForbidden
+	}
+	if _, err := tx.Exec(`INSERT INTO blobs (vault_id, id, size, created) VALUES (?,?,?,?)`, vaultID, blobID, size, store.Now()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

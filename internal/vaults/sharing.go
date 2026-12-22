@@ -97,23 +97,29 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 		if m.Role != "editor" && m.Role != "reader" {
 			return ErrBadRequest
 		}
-		if exists && status == "active" {
+		if !exists {
+			return ErrNotFound
+		}
+		if status == "active" {
 			return ErrAlreadyMember
 		}
-		if exists {
-			_, err = tx.Exec(`UPDATE members SET role = ?, status = 'active' WHERE vault_id = ? AND user_id = ?`, m.Role, vaultID, m.UserID)
-		} else {
-			// Task 3 requires a pending row; until invites exist the
-			// owner may add any registered user directly.
-			var n int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE id = ?`, m.UserID).Scan(&n); err != nil {
-				return err
-			}
-			if n == 0 {
-				return ErrNotFound
-			}
-			_, err = tx.Exec(`INSERT INTO members (vault_id, user_id, role, status) VALUES (?,?,?,'active')`, vaultID, m.UserID, m.Role)
+		// The member row exists only because an invite was accepted. The
+		// keys and role must be those from that invite.
+		var inviteRole, box, sign string
+		err = tx.QueryRow(`SELECT role, accepted_box, accepted_sign FROM invites WHERE vault_id = ? AND accepted_user = ? AND status = 'accepted'`, vaultID, m.UserID).Scan(&inviteRole, &box, &sign)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrBadRequest
 		}
+		if err != nil {
+			return err
+		}
+		if m.Role != inviteRole || m.BoxPublic != box || m.SignPublic != sign {
+			return ErrBadRequest
+		}
+		if _, err = tx.Exec(`UPDATE members SET role = ?, status = 'active' WHERE vault_id = ? AND user_id = ?`, m.Role, vaultID, m.UserID); err != nil {
+			return err
+		}
+		_, err = tx.Exec(`DELETE FROM invites WHERE vault_id = ? AND accepted_user = ?`, vaultID, m.UserID)
 	case "role":
 		if m.Role != "editor" && m.Role != "reader" {
 			return ErrBadRequest

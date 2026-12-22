@@ -6,7 +6,8 @@ import (
 
 // memRecord builds a later-version membership record.
 func memRecord(vault string, version int, op, userID, role string) map[string]any {
-	return map[string]any{"vaultId": vault, "version": version, "prev": b64(32), "op": op, "userId": userID, "role": role, "boxPublic": "box-" + userID, "signPublic": "sign-" + userID}
+	box, sign := keysOf(userID)
+	return map[string]any{"vaultId": vault, "version": version, "prev": b64(32), "op": op, "userId": userID, "role": role, "boxPublic": box, "signPublic": sign}
 }
 
 func (s *testServer) appendMembership(a account, vault string, version int, op, userID, role string) resp {
@@ -28,7 +29,7 @@ func TestAppendMembershipNeedsOwnerAndNextVersion(t *testing.T) {
 	b := s.signup("b@example.com")
 	c := s.signup("c@example.com")
 	v := s.createVault(a)
-	s.mustMembership(a, v, 2, "add", b.userID, "editor")
+	s.addMember(a, v, 2, b, "editor")
 	if r := s.appendMembership(b, v, 3, "add", c.userID, "reader"); r.status != 403 || r.body["error"] != "forbidden" {
 		t.Fatalf("editor append: %d %s", r.status, r.raw)
 	}
@@ -68,7 +69,7 @@ func TestAddRoleRemoveTransferUpdateEnforcement(t *testing.T) {
 	a := s.signup("a@example.com")
 	b := s.signup("b@example.com")
 	v := s.createVault(a)
-	s.mustMembership(a, v, 2, "add", b.userID, "reader")
+	s.addMember(a, v, 2, b, "reader")
 	res := s.commit(b, v, change(b64(16), 0, nil))
 	if res[0]["ok"] != false || res[0]["error"] != "forbidden" {
 		t.Fatalf("reader commit: %v", res)
@@ -124,13 +125,19 @@ func TestRemoveDeletesEnvelopesAndGrants(t *testing.T) {
 	a := s.signup("a@example.com")
 	b := s.signup("b@example.com")
 	v := s.createVault(a)
-	s.mustMembership(a, v, 2, "add", b.userID, "editor")
+	s.addMember(a, v, 2, b, "editor")
 	s.putGrant(a, v, b.userID, 1)
 	s.mustMembership(a, v, 3, "remove", b.userID, "editor")
-	s.mustMembership(a, v, 4, "add", b.userID, "reader")
+	for _, tbl := range []string{"envelopes", "grants"} {
+		var n int
+		if err := s.store.DB.QueryRow(`SELECT COUNT(*) FROM `+tbl+` WHERE vault_id = ? AND user_id = ?`, v, b.userID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("%s left after remove: %d %v", tbl, n, err)
+		}
+	}
+	s.addMember(a, v, 4, b, "reader")
 	k := s.do("GET", "/vaults/"+v+"/keys", b.token, nil)
-	if len(k.body["envelopes"].([]any)) != 0 || len(k.body["grants"].([]any)) != 0 {
-		t.Fatalf("leftovers after remove: %s", k.raw)
+	if len(k.body["envelopes"].([]any)) != 1 || len(k.body["grants"].([]any)) != 0 {
+		t.Fatalf("after re-add only the new self-sealed envelope remains: %s", k.raw)
 	}
 }
 
@@ -158,7 +165,7 @@ func TestAppendEpochNeedsNextNumber(t *testing.T) {
 	a := s.signup("a@example.com")
 	b := s.signup("b@example.com")
 	v := s.createVault(a)
-	s.mustMembership(a, v, 2, "add", b.userID, "editor")
+	s.addMember(a, v, 2, b, "editor")
 	env := func(u string) map[string]any { return map[string]any{"userId": u, "sealed": b64(80)} }
 	if r := s.do("POST", "/vaults/"+v+"/epochs", a.token, epochBody(v, 3, env(a.userID))); r.status != 409 || r.body["error"] != "stale" {
 		t.Fatalf("gap: %d %s", r.status, r.raw)
@@ -180,7 +187,7 @@ func TestAppendEpochNeedsNextNumber(t *testing.T) {
 		t.Fatalf("epoch 2: %d %s", r.status, r.raw)
 	}
 	k := s.do("GET", "/vaults/"+v+"/keys", b.token, nil)
-	if len(k.body["epochs"].([]any)) != 2 || len(k.body["envelopes"].([]any)) != 1 {
+	if len(k.body["epochs"].([]any)) != 2 || len(k.body["envelopes"].([]any)) != 2 {
 		t.Fatalf("keys: %s", k.raw)
 	}
 	if res := s.commit(a, v, func() map[string]any { c := change(b64(16), 0, nil); c["epoch"] = 2; return c }()); res[0]["ok"] != true {
@@ -194,7 +201,7 @@ func TestGrantReplacesEnvelopesForThatUser(t *testing.T) {
 	b := s.signup("b@example.com")
 	c := s.signup("c@example.com")
 	v := s.createVault(a)
-	s.mustMembership(a, v, 2, "add", b.userID, "editor")
+	s.addMember(a, v, 2, b, "editor")
 	if r := s.do("POST", "/vaults/"+v+"/epochs", a.token, epochBody(v, 2, map[string]any{"userId": a.userID, "sealed": b64(80)})); r.status != 204 {
 		t.Fatalf("epoch 2: %d", r.status)
 	}
@@ -240,7 +247,7 @@ func TestMembersListShowsEmailsAndStatus(t *testing.T) {
 	b := s.signup("b@example.com")
 	c := s.signup("c@example.com")
 	v := s.createVault(a)
-	s.mustMembership(a, v, 2, "add", b.userID, "editor")
+	s.addMember(a, v, 2, b, "editor")
 	r := s.do("GET", "/vaults/"+v+"/members", b.token, nil)
 	var ms []map[string]any
 	jsonUnmarshal(r.raw, &ms)
@@ -260,9 +267,9 @@ func TestMembersListShowsEmailsAndStatus(t *testing.T) {
 	if r := s.do("GET", "/vaults/"+v+"/members", c.token, nil); r.status != 404 {
 		t.Fatalf("stranger: %d", r.status)
 	}
-	// a pending row (as Task 3 will create on invite accept) shows pending and cannot write
-	if _, err := s.store.DB.Exec(`INSERT INTO members (vault_id, user_id, role, status) VALUES (?,?,?,'pending')`, v, c.userID, "editor"); err != nil {
-		t.Fatal(err)
+	// an accepted invite shows pending and cannot write
+	if r := s.acceptInvite(c, s.mustInvite(a, v, "editor")); r.status != 204 {
+		t.Fatalf("accept: %d", r.status)
 	}
 	r = s.do("GET", "/vaults/"+v+"/members", a.token, nil)
 	jsonUnmarshal(r.raw, &ms)
@@ -290,10 +297,10 @@ func TestMembersListShowsEmailsAndStatus(t *testing.T) {
 	if r := s.do("GET", "/vaults/"+v+"/keys", c.token, nil); r.status != 200 {
 		t.Fatalf("pending keys: %d", r.status)
 	}
-	s.mustMembership(a, v, 3, "add", c.userID, "reader")
+	s.mustMembership(a, v, 3, "add", c.userID, "editor")
 	list = s.do("GET", "/vaults", c.token, nil)
 	jsonUnmarshal(list.raw, &vs)
-	if vs[0]["status"] != "active" || vs[0]["role"] != "reader" {
+	if vs[0]["status"] != "active" || vs[0]["role"] != "editor" {
 		t.Fatalf("activated: %s", list.raw)
 	}
 }

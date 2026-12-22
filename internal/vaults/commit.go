@@ -81,6 +81,13 @@ func (s *Service) commitOne(ctx context.Context, vaultID, userID, deviceID strin
 		return res, 0, err
 	}
 	defer tx.Rollback()
+	// A removal or demotion may have landed since Commit checked access.
+	if ok, err := mayWriteTx(tx, vaultID, userID); err != nil {
+		return res, 0, err
+	} else if !ok {
+		res.Error = "forbidden"
+		return res, 0, nil
+	}
 	var current int64
 	err = tx.QueryRow(`SELECT version FROM files WHERE vault_id = ? AND file_id = ?`, vaultID, c.FileID).Scan(&current)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {

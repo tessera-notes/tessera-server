@@ -23,6 +23,10 @@ func vaultErr(err error) error {
 		return errStale
 	case errors.Is(err, vaults.ErrAlreadyMember):
 		return errAlreadyMember
+	case errors.Is(err, vaults.ErrUsed):
+		return errUsed
+	case errors.Is(err, vaults.ErrExpired):
+		return errExpired
 	case errors.Is(err, vaults.ErrTooLarge):
 		return errTooLarge
 	}
