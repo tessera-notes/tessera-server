@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/tessera-notes/tessera-server/internal/vaults"
+	"github.com/tessera-notes/tessera-server/internal/ws"
 )
 
 func (s *Server) routeInvites() {
@@ -51,10 +52,12 @@ func (s *Server) routeInvites() {
 		if !readJSON(w, r, &in) {
 			return
 		}
-		if err := s.vaults.AcceptInvite(r.Context(), session(r).UserID, r.PathValue("id"), in); err != nil {
+		vaultID, head, err := s.vaults.AcceptInvite(r.Context(), session(r).UserID, r.PathValue("id"), in)
+		if err != nil {
 			s.fail(w, vaultErr(err))
 			return
 		}
+		s.hub.PublishEvent(vaultID, head, ws.EventInviteAccepted)
 		w.WriteHeader(http.StatusNoContent)
 	}))
 }

@@ -192,50 +192,57 @@ func (s *Service) GetInvite(ctx context.Context, id string) (InviteInfo, error) 
 }
 
 // AcceptInvite adds the caller to the invite's vault as a pending member and
-// stores the envelopes they sealed to themselves.
-func (s *Service) AcceptInvite(ctx context.Context, userID, id string, in AcceptInput) error {
+// stores the envelopes they sealed to themselves. It returns the vault and its
+// head, for the notice to the owner's devices.
+func (s *Service) AcceptInvite(ctx context.Context, userID, id string, in AcceptInput) (vaultID string, head int64, err error) {
 	tx, err := s.st.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	defer tx.Rollback()
 	vaultID, role, _, _, _, err := inviteState(tx, id)
 	if err != nil {
-		return err
+		return "", 0, err
 	}
 	var n int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&n); err != nil {
-		return err
+		return "", 0, err
 	}
 	if n > 0 {
-		return ErrAlreadyMember
+		return "", 0, ErrAlreadyMember
 	}
 	if !isB64(in.BoxPublic, 32) || !isB64(in.SignPublic, 32) || !isB64(in.MAC, 32) || len(in.Envelopes) == 0 {
-		return ErrBadRequest
+		return "", 0, ErrBadRequest
 	}
 	seen := map[int]bool{}
 	for _, e := range in.Envelopes {
 		if !isB64(e.Sealed, 0) || seen[e.Epoch] {
-			return ErrBadRequest
+			return "", 0, ErrBadRequest
 		}
 		seen[e.Epoch] = true
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM epochs WHERE vault_id = ? AND epoch = ?`, vaultID, e.Epoch).Scan(&n); err != nil {
-			return err
+			return "", 0, err
 		}
 		if n == 0 {
-			return ErrBadRequest
+			return "", 0, ErrBadRequest
 		}
 	}
 	if _, err := tx.Exec(`INSERT INTO members (vault_id, user_id, role, status) VALUES (?,?,?,'pending')`, vaultID, userID, role); err != nil {
-		return err
+		return "", 0, err
 	}
 	for _, e := range in.Envelopes {
 		if _, err := tx.Exec(`INSERT INTO envelopes (vault_id, epoch, user_id, sealed) VALUES (?,?,?,?)`, vaultID, e.Epoch, userID, e.Sealed); err != nil {
-			return err
+			return "", 0, err
 		}
 	}
 	if _, err := tx.Exec(`UPDATE invites SET status = 'accepted', accepted_user = ?, accepted_box = ?, accepted_sign = ?, accepted_mac = ? WHERE id = ?`, userID, in.BoxPublic, in.SignPublic, in.MAC, id); err != nil {
-		return err
+		return "", 0, err
 	}
-	return tx.Commit()
+	if err := tx.QueryRow(`SELECT head_seq FROM vaults WHERE id = ?`, vaultID).Scan(&head); err != nil {
+		return "", 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", 0, err
+	}
+	return vaultID, head, nil
 }

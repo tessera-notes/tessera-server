@@ -1,11 +1,15 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 )
 
 // keysOf gives a user fixed, valid public keys, so that accept bodies and
@@ -441,5 +445,39 @@ func TestRemovedMemberCannotCommit(t *testing.T) {
 	s.store.DB.QueryRow(`SELECT COUNT(*) FROM changes WHERE vault_id = ? AND user_id = ?`, v, b.userID).Scan(&n)
 	if n != 1 {
 		t.Fatalf("changes by b: %d", n)
+	}
+}
+
+// The owner's devices activate a new member on this notice instead of waiting
+// for their next poll. It carries the unchanged headSeq.
+func TestAcceptPublishesNotice(t *testing.T) {
+	s, a, v := setupVault(t)
+	b := s.signup("b@example.com")
+	s.commit(a, v, change(b64(16), 0, nil))
+	id := s.mustInvite(a, v, "editor")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(s.URL, "http")+"/api/v1/ws?token="+a.token, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if err := wsjson.Write(ctx, c, map[string]any{"subscribe": []string{v}}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+
+	if r := s.acceptInvite(b, id); r.status != 204 {
+		t.Fatalf("accept: %d %s", r.status, r.raw)
+	}
+	readCtx, cancel2 := context.WithTimeout(ctx, time.Second)
+	defer cancel2()
+	var msg map[string]any
+	if err := wsjson.Read(readCtx, c, &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg["vaultId"] != v || msg["seq"] != float64(1) || msg["event"] != "invite-accepted" {
+		t.Fatalf("got %v", msg)
 	}
 }
