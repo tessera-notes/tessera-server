@@ -34,7 +34,9 @@ type AcceptedBy struct {
 	Email      string `json:"email"`
 	BoxPublic  string `json:"boxPublic"`
 	SignPublic string `json:"signPublic"`
-	MAC        string `json:"mac"`
+	// NextSignHash is the invitee's next-key commitment, "" when none.
+	NextSignHash string `json:"nextSignHash"`
+	MAC          string `json:"mac"`
 }
 
 // InviteSummary is one entry of GET /vaults/{id}/invites.
@@ -48,10 +50,12 @@ type InviteSummary struct {
 
 // AcceptInput is the body of POST /invites/{id}/accept.
 type AcceptInput struct {
-	BoxPublic  string     `json:"boxPublic"`
-	SignPublic string     `json:"signPublic"`
-	MAC        string     `json:"mac"`
-	Envelopes  []Envelope `json:"envelopes"`
+	BoxPublic  string `json:"boxPublic"`
+	SignPublic string `json:"signPublic"`
+	// NextSignHash must be the caller's registered commitment, "" when none.
+	NextSignHash string     `json:"nextSignHash"`
+	MAC          string     `json:"mac"`
+	Envelopes    []Envelope `json:"envelopes"`
 }
 
 // CreateInvite stores a single-use invite for the owner. The server keeps the
@@ -94,7 +98,7 @@ func (s *Service) ListInvites(vaultID, userID string) ([]InviteSummary, error) {
 	if role != "owner" {
 		return nil, ErrForbidden
 	}
-	rows, err := s.st.DB.Query(`SELECT i.id, i.role, i.expires_at, i.status, i.accepted_user, u.email, i.accepted_box, i.accepted_sign, i.accepted_mac
+	rows, err := s.st.DB.Query(`SELECT i.id, i.role, i.expires_at, i.status, i.accepted_user, u.email, i.accepted_box, i.accepted_sign, i.accepted_next, i.accepted_mac
 		FROM invites i LEFT JOIN users u ON u.id = i.accepted_user WHERE i.vault_id = ? ORDER BY i.created, i.id`, vaultID)
 	if err != nil {
 		return nil, err
@@ -104,11 +108,12 @@ func (s *Service) ListInvites(vaultID, userID string) ([]InviteSummary, error) {
 	for rows.Next() {
 		var v InviteSummary
 		var user, email, box, sign, mac sql.NullString
-		if err := rows.Scan(&v.ID, &v.Role, &v.ExpiresAt, &v.Status, &user, &email, &box, &sign, &mac); err != nil {
+		var next string
+		if err := rows.Scan(&v.ID, &v.Role, &v.ExpiresAt, &v.Status, &user, &email, &box, &sign, &next, &mac); err != nil {
 			return nil, err
 		}
 		if v.Status == "accepted" {
-			v.Accepted = &AcceptedBy{UserID: user.String, Email: email.String, BoxPublic: box.String, SignPublic: sign.String, MAC: mac.String}
+			v.Accepted = &AcceptedBy{UserID: user.String, Email: email.String, BoxPublic: box.String, SignPublic: sign.String, NextSignHash: next, MAC: mac.String}
 		}
 		out = append(out, v)
 	}
@@ -214,6 +219,13 @@ func (s *Service) AcceptInvite(ctx context.Context, userID, id string, in Accept
 	if !isB64(in.BoxPublic, 32) || !isB64(in.SignPublic, 32) || !isB64(in.MAC, 32) || len(in.Envelopes) == 0 {
 		return "", 0, ErrBadRequest
 	}
+	reg, err := registeredKeys(tx, userID)
+	if err != nil {
+		return "", 0, err
+	}
+	if in.NextSignHash != reg.next {
+		return "", 0, ErrBadRequest
+	}
 	seen := map[int]bool{}
 	for _, e := range in.Envelopes {
 		if !isB64(e.Sealed, 0) || seen[e.Epoch] {
@@ -235,7 +247,7 @@ func (s *Service) AcceptInvite(ctx context.Context, userID, id string, in Accept
 			return "", 0, err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE invites SET status = 'accepted', accepted_user = ?, accepted_box = ?, accepted_sign = ?, accepted_mac = ? WHERE id = ?`, userID, in.BoxPublic, in.SignPublic, in.MAC, id); err != nil {
+	if _, err := tx.Exec(`UPDATE invites SET status = 'accepted', accepted_user = ?, accepted_box = ?, accepted_sign = ?, accepted_next = ?, accepted_mac = ? WHERE id = ?`, userID, in.BoxPublic, in.SignPublic, in.NextSignHash, in.MAC, id); err != nil {
 		return "", 0, err
 	}
 	if err := tx.QueryRow(`SELECT head_seq FROM vaults WHERE id = ?`, vaultID).Scan(&head); err != nil {

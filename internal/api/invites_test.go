@@ -36,11 +36,13 @@ func (s *testServer) mustInvite(a account, vault, role string) string {
 	return id
 }
 
+// acceptInvite accepts with the user's fixed keys and registered next-key
+// commitment.
 func (s *testServer) acceptInvite(b account, id string) resp {
 	s.t.Helper()
 	box, sign := keysOf(b.userID)
 	return s.do("POST", "/invites/"+id+"/accept", b.token, map[string]any{
-		"boxPublic": box, "signPublic": sign, "mac": b64(32),
+		"boxPublic": box, "signPublic": sign, "mac": b64(32), "nextSignHash": s.registered(b).next,
 		"envelopes": []map[string]any{{"epoch": 1, "sealed": b64(80)}}})
 }
 
@@ -479,5 +481,66 @@ func TestAcceptPublishesNotice(t *testing.T) {
 	}
 	if msg["vaultId"] != v || msg["seq"] != float64(1) || msg["event"] != "invite-accepted" {
 		t.Fatalf("got %v", msg)
+	}
+}
+
+func TestAddBindsAcceptedNext(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	b, nb := s.signupNext("b@example.com")
+	c := s.signup("c@example.com")
+	v := s.createVault(a)
+	box, sign := keysOf(b.userID)
+	accept := func(u account, id, next string) resp {
+		return s.do("POST", "/invites/"+id+"/accept", u.token, map[string]any{
+			"boxPublic": box, "signPublic": sign, "mac": b64(32), "nextSignHash": next,
+			"envelopes": []map[string]any{{"epoch": 1, "sealed": b64(80)}}})
+	}
+	id := s.mustInvite(a, v, "editor")
+	for name, next := range map[string]string{"none": "", "other": b64(32)} {
+		if r := accept(b, id, next); r.status != 400 || r.body["error"] != "bad_request" {
+			t.Fatalf("accept with %s commitment: %d %s", name, r.status, r.raw)
+		}
+	}
+	if r := accept(c, id, b64(32)); r.status != 400 {
+		t.Fatalf("a commitment from an account without one: %d %s", r.status, r.raw)
+	}
+	if r := accept(b, id, nb); r.status != 204 {
+		t.Fatalf("accept: %d %s", r.status, r.raw)
+	}
+	var l []map[string]any
+	jsonUnmarshal(s.do("GET", "/vaults/"+v+"/invites", a.token, nil).raw, &l)
+	if acc := l[0]["accepted"].(map[string]any); acc["nextSignHash"] != nb {
+		t.Fatalf("listed: %v", acc)
+	}
+	add := func(next any) resp {
+		rec := memRecord(v, 2, "add", b.userID, "editor")
+		if next != nil {
+			rec["nextSignHash"] = next
+		}
+		return s.postRecord(a, v, rec)
+	}
+	if r := add(nil); r.status != 400 {
+		t.Fatalf("add without commitment: %d %s", r.status, r.raw)
+	}
+	if r := add(b64(32)); r.status != 400 {
+		t.Fatalf("add with another commitment: %d %s", r.status, r.raw)
+	}
+	if r := add(nb); r.status != 204 {
+		t.Fatalf("add: %d %s", r.status, r.raw)
+	}
+
+	// The commitment must be both the registered one and the accepted one.
+	// c accepted before registering a next key, so neither value fits.
+	if r := s.acceptInvite(c, s.mustInvite(a, v, "reader")); r.status != 204 {
+		t.Fatalf("accept c: %d %s", r.status, r.raw)
+	}
+	nc := s.commitNextKey(c)
+	for name, next := range map[string]any{"accepted": "", "registered": nc} {
+		rec := memRecord(v, 3, "add", c.userID, "reader")
+		rec["nextSignHash"] = next
+		if r := s.postRecord(a, v, rec); r.status != 400 {
+			t.Fatalf("add c with the %s commitment: %d %s", name, r.status, r.raw)
+		}
 	}
 }
