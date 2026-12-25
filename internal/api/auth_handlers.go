@@ -110,7 +110,9 @@ func (s *Server) routeAuth() {
 	}))
 	s.mux.HandleFunc("POST /api/v1/auth/keys", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
 		var in auth.KeysInput
-		if !readJSON(w, r, &in) {
+		// Room for a 1 MiB keyring (about 1.4 MB of base64url) and the keys.
+		r.Body = http.MaxBytesReader(w, r.Body, 3<<20)
+		if !readJSONNoLimit(w, r, &in) {
 			return
 		}
 		if err := s.auth.ReplaceKeys(r.Context(), session(r), in); err != nil {

@@ -547,3 +547,64 @@ func TestPasswordChangeRateLimited(t *testing.T) {
 		t.Fatalf("login shares the budget: %d", r.status)
 	}
 }
+
+func TestReplaceKeysWithKeyring(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	other := s.login(a, "Phone").body["token"].(string)
+	keyring := func(token string) resp { return s.do("GET", "/me/keyring", token, nil) }
+
+	// No keyring yet: none is needed, and a sent one must be version 1.
+	stale := keysBody(a, b64(32))
+	stale["keyring"] = map[string]any{"version": 2, "data": b64(40)}
+	if r := s.do("POST", "/auth/keys", a.token, stale); r.status != 409 || r.body["error"] != "stale" {
+		t.Fatalf("version 2 with none stored: %d %s", r.status, r.raw)
+	}
+	for _, bad := range []map[string]any{{"version": 0, "data": b64(40)}, {"version": 1, "data": ""}, {"version": 1, "data": "not base64!"}} {
+		body := keysBody(a, b64(32))
+		body["keyring"] = bad
+		if r := s.do("POST", "/auth/keys", a.token, body); r.status != 400 || r.body["error"] != "bad_request" {
+			t.Fatalf("keyring %v: %d %s", bad, r.status, r.raw)
+		}
+	}
+
+	// A stored keyring: the replacement must carry its next version.
+	if r := s.do("PUT", "/me/keyring", a.token, map[string]any{"baseVersion": 0, "data": b64(10)}); r.status != 200 {
+		t.Fatalf("put: %d %s", r.status, r.raw)
+	}
+	before := s.do("GET", "/me", a.token, nil).raw
+	again := keysBody(a, b64(32))
+	again["keyring"] = map[string]any{"version": 1, "data": b64(40)}
+	for _, body := range []map[string]any{keysBody(a, b64(32)), again} {
+		if r := s.do("POST", "/auth/keys", a.token, body); r.status != 409 || r.body["error"] != "stale" {
+			t.Fatalf("stale keyring: %d %s", r.status, r.raw)
+		}
+	}
+	// Nothing changed: same keys, same password, other devices signed in.
+	if r := s.do("GET", "/me", a.token, nil); string(r.raw) != string(before) {
+		t.Fatalf("keys changed: %s", r.raw)
+	}
+	if r := s.do("GET", "/me", other, nil); r.status != 200 {
+		t.Fatalf("a refused replacement signed out a device: %d", r.status)
+	}
+	if r := keyring(a.token); r.body["version"].(float64) != 1 {
+		t.Fatalf("keyring changed: %s", r.raw)
+	}
+
+	body := keysBody(a, b64(32))
+	data := b64(300)
+	body["keyring"] = map[string]any{"version": 2, "data": data}
+	if r := s.do("POST", "/auth/keys", a.token, body); r.status != 204 {
+		t.Fatalf("replace: %d %s", r.status, r.raw)
+	}
+	if r := keyring(a.token); r.body["version"].(float64) != 2 || r.body["data"] != data {
+		t.Fatalf("keyring: %s", r.raw)
+	}
+	if me := s.do("GET", "/me", a.token, nil); me.body["signPublic"] != body["signPublic"] {
+		t.Fatalf("me: %s", me.raw)
+	}
+	// It is the stored keyring from now on.
+	if r := s.do("PUT", "/me/keyring", a.token, map[string]any{"baseVersion": 2, "data": b64(10)}); r.status != 200 {
+		t.Fatalf("put after: %d %s", r.status, r.raw)
+	}
+}

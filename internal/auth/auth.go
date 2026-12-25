@@ -30,6 +30,9 @@ var (
 	ErrRevoked           = errors.New("session_revoked")
 	ErrNotFound          = errors.New("not_found")
 	ErrAlreadySet        = errors.New("already_set")
+	// ErrStale: the keyring sent with a key replacement is not the next
+	// version of the stored one.
+	ErrStale = errors.New("stale")
 )
 
 // KDF describes the client's password derivation parameters.
@@ -512,7 +515,20 @@ type KeysInput struct {
 	EncNextKeyRecovery      string `json:"encNextKeyRecovery"`
 	EncPreviousKeys         string `json:"encPreviousKeys"`
 	EncPreviousKeysRecovery string `json:"encPreviousKeysRecovery"`
+	// Keyring is the user's keyring re-encrypted for the new keys, stored
+	// with them. Required when the user has a keyring.
+	Keyring *KeyringInput `json:"keyring,omitempty"`
 }
+
+// KeyringInput is a keyring version to store; the server never parses it.
+type KeyringInput struct {
+	Version int64  `json:"version"`
+	Data    string `json:"data"`
+}
+
+// MaxKeyring is the most opaque keyring data, decoded, a user may store:
+// the same limit as PUT /me/keyring.
+const MaxKeyring = 1 << 20
 
 func (in *KeysInput) validate() error {
 	switch {
@@ -541,11 +557,22 @@ func (in *KeysInput) validate() error {
 	case !decodeLen(in.EncPreviousKeysRecovery, 0):
 		return ValidationError{"encPreviousKeysRecovery"}
 	}
+	if k := in.Keyring; k != nil {
+		if k.Version < 1 || base64.RawURLEncoding.DecodedLen(len(k.Data)) > MaxKeyring+2 {
+			return ValidationError{"keyring"}
+		}
+		if b, err := base64.RawURLEncoding.DecodeString(k.Data); err != nil || len(b) == 0 || len(b) > MaxKeyring {
+			return ValidationError{"keyring"}
+		}
+	}
 	return nil
 }
 
 // ReplaceKeys replaces every key and the password in one step and signs out
-// every other device of the user.
+// every other device of the user. The keyring, encrypted for the old keys,
+// is replaced in the same step by the one sent, which must be the next
+// version of the stored one (ErrStale otherwise, and nothing changes). A
+// user with a keyring must send one: the old one would no longer open.
 func (s *Service) ReplaceKeys(ctx context.Context, sess Session, in KeysInput) error {
 	if err := in.validate(); err != nil {
 		return err
@@ -571,6 +598,23 @@ func (s *Service) ReplaceKeys(ctx context.Context, sess Session, in KeysInput) e
 		in.NewKdfSalt, newHash, in.BoxPublic, in.SignPublic, in.EncPrivateMaster, in.EncPrivateRecovery, recoveryHash,
 		in.NextSignHash, in.EncNextKey, in.EncNextKeyRecovery, in.EncPreviousKeys, in.EncPreviousKeysRecovery, sess.UserID); err != nil {
 		return err
+	}
+	var stored int64
+	if err := tx.QueryRow(`SELECT version FROM keyrings WHERE user_id = ?`, sess.UserID).Scan(&stored); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if in.Keyring == nil {
+		if stored != 0 {
+			return ErrStale
+		}
+	} else {
+		if in.Keyring.Version != stored+1 {
+			return ErrStale
+		}
+		if _, err := tx.Exec(`INSERT INTO keyrings (user_id, version, data) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET version = excluded.version, data = excluded.data`,
+			sess.UserID, in.Keyring.Version, in.Keyring.Data); err != nil {
+			return err
+		}
 	}
 	if err := signOutOthers(tx, sess); err != nil {
 		return err
