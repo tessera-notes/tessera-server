@@ -122,7 +122,8 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 			return ErrAlreadyMember
 		}
 		// The member row exists only because an invite was accepted. The
-		// keys and role must be those from that invite.
+		// keys, role and commitment must be those from that invite; the
+		// commitment was bound to the registered one on accept.
 		var inviteRole, box, sign, next string
 		err = tx.QueryRow(`SELECT role, accepted_box, accepted_sign, accepted_next FROM invites WHERE vault_id = ? AND accepted_user = ? AND status = 'accepted'`, vaultID, m.UserID).Scan(&inviteRole, &box, &sign, &next)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -132,14 +133,6 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 			return err
 		}
 		if m.Role != inviteRole || m.BoxPublic != box || m.SignPublic != sign || m.NextSignHash != next {
-			return ErrBadRequest
-		}
-		// The commitment must also still be the registered one.
-		var reg accountKeys
-		if reg, err = registeredKeys(tx, m.UserID); err != nil {
-			return err
-		}
-		if m.NextSignHash != reg.next {
 			return ErrBadRequest
 		}
 		if _, err = tx.Exec(`UPDATE members SET role = ?, status = 'active' WHERE vault_id = ? AND user_id = ?`, m.Role, vaultID, m.UserID); err != nil {
@@ -211,6 +204,9 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 			if err := sameKeys(tx, vaultID, m); err != nil {
 				return err
 			}
+			if err := uncommitted(tx, vaultID, m.UserID); err != nil {
+				return err
+			}
 			if reg.next == "" || m.NextSignHash != reg.next ||
 				m.Request != nil && !validKeyChange(m.Request.Record, m.Request.Signature, vaultID, m.UserID, "commit-next", reg) {
 				return ErrBadRequest
@@ -251,6 +247,35 @@ func sameKeys(tx *sql.Tx, vaultID string, m memberRecord) error {
 			return ErrBadRequest
 		}
 		return nil
+	}
+	return rows.Err()
+}
+
+// uncommitted refuses a commit-next for a user whose chain entry already
+// commits to a next key. The commitment is set by create, add and
+// commit-next and replaced by rekey; other ops leave it as it is.
+func uncommitted(tx *sql.Tx, vaultID, userID string) error {
+	rows, err := tx.Query(`SELECT record FROM membership WHERE vault_id = ? ORDER BY version DESC`, vaultID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec string
+		var prior memberRecord
+		if err := rows.Scan(&rec); err != nil {
+			return err
+		}
+		if json.Unmarshal([]byte(rec), &prior) != nil || prior.UserID != userID {
+			continue
+		}
+		switch prior.Op {
+		case "create", "add", "commit-next", "rekey":
+			if prior.NextSignHash != "" {
+				return ErrBadRequest
+			}
+			return nil
+		}
 	}
 	return rows.Err()
 }

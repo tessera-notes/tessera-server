@@ -516,3 +516,58 @@ func TestRoleAfterRekey(t *testing.T) {
 		t.Fatalf("transfer naming the new keys: %d %s", r.status, r.raw)
 	}
 }
+
+// A member's commitment is set once, by create, add or commit-next, and
+// replaced only by a rekey.
+func TestCommitNextOnce(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	b := s.signup("b@example.com")
+	c, nc := s.signupNext("c@example.com")
+	d := s.signup("d@example.com")
+	v := s.createVault(a)
+	s.addMember(a, v, 2, b, "editor")
+	if r := s.acceptInvite(c, s.mustInvite(a, v, "reader")); r.status != 204 {
+		t.Fatalf("accept c: %d %s", r.status, r.raw)
+	}
+	add := memRecord(v, 3, "add", c.userID, "reader")
+	add["nextSignHash"] = nc
+	if r := s.postRecord(a, v, add); r.status != 204 {
+		t.Fatalf("add c: %d %s", r.status, r.raw)
+	}
+	s.addMember(a, v, 4, d, "reader")
+	cb, cs := keysOf(c.userID)
+	if r := s.postKeyChange(c, v, keyChangeBody(v, c.userID, "commit-next", regKeys{next: nc})); r.status != 400 {
+		t.Fatalf("request after an add with a commitment: %d %s", r.status, r.raw)
+	}
+	if r := s.postRecord(a, v, commitNextRecord(v, 5, c.userID, "reader", cb, cs, nc)); r.status != 400 {
+		t.Fatalf("commit-next after an add with a commitment: %d %s", r.status, r.raw)
+	}
+
+	nb := s.commitNextKey(b)
+	bb, bs := keysOf(b.userID)
+	s.mustMembership(a, v, 5, "role", b.userID, "reader")
+	if r := s.postKeyChange(b, v, keyChangeBody(v, b.userID, "commit-next", regKeys{next: nb})); r.status != 204 {
+		t.Fatalf("first request: %d %s", r.status, r.raw)
+	}
+	if r := s.postRecord(a, v, commitNextRecord(v, 6, b.userID, "reader", bb, bs, nb)); r.status != 204 {
+		t.Fatalf("first commit-next: %d %s", r.status, r.raw)
+	}
+	// a later role record without the field does not clear the commitment
+	s.mustMembership(a, v, 7, "role", b.userID, "editor")
+	if r := s.postKeyChange(b, v, keyChangeBody(v, b.userID, "commit-next", regKeys{next: nb})); r.status != 400 {
+		t.Fatalf("second request: %d %s", r.status, r.raw)
+	}
+	if r := s.postRecord(a, v, commitNextRecord(v, 8, b.userID, "editor", bb, bs, nb)); r.status != 400 {
+		t.Fatalf("second commit-next: %d %s", r.status, r.raw)
+	}
+
+	// a rekey sets a commitment too
+	nd := s.replaceKeys(&d)
+	if r := s.postRecord(a, v, rekeyRecord(v, 8, d.userID, "reader", nd)); r.status != 204 {
+		t.Fatalf("rekey d: %d %s", r.status, r.raw)
+	}
+	if r := s.postRecord(a, v, commitNextRecord(v, 9, d.userID, "reader", nd.box, nd.sign, nd.next)); r.status != 400 {
+		t.Fatalf("commit-next after a rekey: %d %s", r.status, r.raw)
+	}
+}

@@ -83,6 +83,11 @@ func (s *Service) PutKeyChange(ctx context.Context, vaultID, userID string, in K
 	if !validKeyChange(in.Record, in.Signature, vaultID, userID, in.Kind, reg) {
 		return 0, ErrBadRequest
 	}
+	if in.Kind == "commit-next" {
+		if err := uncommitted(tx, vaultID, userID); err != nil {
+			return 0, err
+		}
+	}
 	if _, err := tx.Exec(`INSERT INTO key_changes (vault_id, user_id, kind, record, signature, created) VALUES (?,?,?,?,?,?)
 		ON CONFLICT(vault_id, user_id) DO UPDATE SET kind = excluded.kind, record = excluded.record, signature = excluded.signature, created = excluded.created`,
 		vaultID, userID, in.Kind, string(in.Record), in.Signature, store.Now()); err != nil {

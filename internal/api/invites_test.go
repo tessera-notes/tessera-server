@@ -529,18 +529,30 @@ func TestAddBindsAcceptedNext(t *testing.T) {
 	if r := add(nb); r.status != 204 {
 		t.Fatalf("add: %d %s", r.status, r.raw)
 	}
+}
 
-	// The commitment must be both the registered one and the accepted one.
-	// c accepted before registering a next key, so neither value fits.
+// The add binds the commitment the invitee sent on accept. One registered
+// later is committed afterwards with a commit-next.
+func TestAddAfterInviteeRegistersNextKey(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	c := s.signup("c@example.com")
+	v := s.createVault(a)
 	if r := s.acceptInvite(c, s.mustInvite(a, v, "reader")); r.status != 204 {
-		t.Fatalf("accept c: %d %s", r.status, r.raw)
+		t.Fatalf("accept: %d %s", r.status, r.raw)
 	}
 	nc := s.commitNextKey(c)
-	for name, next := range map[string]any{"accepted": "", "registered": nc} {
-		rec := memRecord(v, 3, "add", c.userID, "reader")
-		rec["nextSignHash"] = next
-		if r := s.postRecord(a, v, rec); r.status != 400 {
-			t.Fatalf("add c with the %s commitment: %d %s", name, r.status, r.raw)
-		}
+	rec := memRecord(v, 2, "add", c.userID, "reader")
+	rec["nextSignHash"] = nc
+	if r := s.postRecord(a, v, rec); r.status != 400 {
+		t.Fatalf("add with a commitment not sent on accept: %d %s", r.status, r.raw)
+	}
+	rec["nextSignHash"] = ""
+	if r := s.postRecord(a, v, rec); r.status != 204 {
+		t.Fatalf("add with the accepted commitment: %d %s", r.status, r.raw)
+	}
+	box, sign := keysOf(c.userID)
+	if r := s.postRecord(a, v, commitNextRecord(v, 3, c.userID, "reader", box, sign, nc)); r.status != 204 {
+		t.Fatalf("commit-next after the add: %d %s", r.status, r.raw)
 	}
 }
