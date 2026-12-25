@@ -44,8 +44,10 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "bad_request")
 	case errors.Is(err, auth.ErrSetupCodeRequired), errors.Is(err, auth.ErrSignupClosed), errors.Is(err, errForbidden):
 		writeError(w, http.StatusForbidden, err.Error())
-	case errors.Is(err, auth.ErrEmailTaken), errors.Is(err, errExists):
+	case errors.Is(err, auth.ErrEmailTaken), errors.Is(err, errExists), errors.Is(err, errStale), errors.Is(err, errAlreadyMember), errors.Is(err, errUsed):
 		writeError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, errExpired):
+		writeError(w, http.StatusGone, err.Error())
 	case errors.Is(err, auth.ErrBadCredentials), errors.Is(err, auth.ErrRevoked):
 		writeError(w, http.StatusUnauthorized, err.Error())
 	case errors.Is(err, auth.ErrRateLimited):
@@ -63,9 +65,13 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 }
 
 var (
-	errForbidden  = errors.New("forbidden")
-	errExists     = errors.New("exists")
-	errNotFound   = errors.New("not_found")
-	errBadRequest = errors.New("bad_request")
-	errTooLarge   = errors.New("too_large")
+	errForbidden     = errors.New("forbidden")
+	errExists        = errors.New("exists")
+	errNotFound      = errors.New("not_found")
+	errBadRequest    = errors.New("bad_request")
+	errTooLarge      = errors.New("too_large")
+	errStale         = errors.New("stale")
+	errAlreadyMember = errors.New("already_member")
+	errUsed          = errors.New("used")
+	errExpired       = errors.New("expired")
 )

@@ -45,6 +45,8 @@ type Service struct {
 	st      *store.Store
 	blobs   blobs.Store
 	maxBlob int64
+	// betweenKeyReads, when set by a test, runs in the middle of Keys.
+	betweenKeyReads func()
 }
 
 // New creates the service; maxBlob is the per-file limit in bytes.
@@ -54,7 +56,7 @@ func New(st *store.Store, b blobs.Store, maxBlob int64) *Service {
 
 func isB64(s string, n int) bool {
 	b, err := base64.RawURLEncoding.DecodeString(s)
-	return err == nil && (n == 0 && len(b) > 0 || len(b) == n)
+	return err == nil && (n == 0 && len(b) > 0 || n > 0 && len(b) == n)
 }
 
 // Role returns the caller's role in a vault, or ErrNotFound for non-members.
@@ -65,6 +67,30 @@ func (s *Service) Role(vaultID, userID string) (string, error) {
 		return "", ErrNotFound
 	}
 	return role, err
+}
+
+// Access returns the caller's role and status ("active" or "pending") in a
+// vault, or ErrNotFound for non-members.
+func (s *Service) Access(vaultID, userID string) (role, status string, err error) {
+	err = s.st.DB.QueryRow(`SELECT role, status FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&role, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	return role, status, err
+}
+
+// mayWrite reports whether a member may upload and commit: owners and
+// editors, once active.
+func mayWrite(role, status string) bool { return status == "active" && CanWrite(role) }
+
+// mayWriteTx is mayWrite for the caller's current row, read inside tx.
+func mayWriteTx(tx *sql.Tx, vaultID, userID string) (bool, error) {
+	var role, status string
+	err := tx.QueryRow(`SELECT role, status FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&role, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && mayWrite(role, status), err
 }
 
 // CanWrite reports whether a role may upload and commit.
@@ -128,12 +154,13 @@ type Summary struct {
 	ID      string `json:"id"`
 	EncName string `json:"encName"`
 	Role    string `json:"role"`
+	Status  string `json:"status"`
 	HeadSeq int64  `json:"headSeq"`
 }
 
 // List returns the vaults the user is a member of.
 func (s *Service) List(userID string) ([]Summary, error) {
-	rows, err := s.st.DB.Query(`SELECT v.id, v.enc_name, m.role, v.head_seq FROM vaults v JOIN members m ON m.vault_id = v.id WHERE m.user_id = ? ORDER BY v.created`, userID)
+	rows, err := s.st.DB.Query(`SELECT v.id, v.enc_name, m.role, m.status, v.head_seq FROM vaults v JOIN members m ON m.vault_id = v.id WHERE m.user_id = ? ORDER BY v.created`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -141,7 +168,7 @@ func (s *Service) List(userID string) ([]Summary, error) {
 	out := []Summary{}
 	for rows.Next() {
 		var v Summary
-		if err := rows.Scan(&v.ID, &v.EncName, &v.Role, &v.HeadSeq); err != nil {
+		if err := rows.Scan(&v.ID, &v.EncName, &v.Role, &v.Status, &v.HeadSeq); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -174,69 +201,111 @@ type Keys struct {
 	Membership []VersionedRecord `json:"membership"`
 	Epochs     []EpochRecord     `json:"epochs"`
 	Envelopes  []Envelope        `json:"envelopes"`
+	Grants     []GrantRecord     `json:"grants"`
 }
 
-// Keys returns the membership chain, epochs and the caller's envelopes.
+// GrantRecord is a grant in GET /keys.
+type GrantRecord struct {
+	Record    json.RawMessage `json:"record"`
+	Signature string          `json:"signature"`
+}
+
+// Keys returns the membership chain, epochs and the caller's envelopes and
+// grants. Everything, the membership check included, is read in one
+// transaction: a rotation landing between separate reads would give a reply
+// with an envelope for an epoch it does not list.
 func (s *Service) Keys(vaultID, userID string) (Keys, error) {
-	if _, err := s.Role(vaultID, userID); err != nil {
+	tx, err := s.st.DB.BeginTx(context.Background(), nil)
+	if err != nil {
 		return Keys{}, err
 	}
-	k := Keys{Membership: []VersionedRecord{}, Epochs: []EpochRecord{}, Envelopes: []Envelope{}}
-	rows, err := s.st.DB.Query(`SELECT version, record, signature FROM membership WHERE vault_id = ? ORDER BY version`, vaultID)
-	if err != nil {
-		return k, err
+	defer tx.Rollback()
+	var member int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&member); err != nil {
+		return Keys{}, err
 	}
-	for rows.Next() {
+	if member == 0 {
+		return Keys{}, ErrNotFound
+	}
+	k := Keys{Membership: []VersionedRecord{}, Epochs: []EpochRecord{}, Envelopes: []Envelope{}, Grants: []GrantRecord{}}
+	err = eachRow(tx, func(rows *sql.Rows) error {
 		var r VersionedRecord
 		var rec string
 		if err := rows.Scan(&r.Version, &rec, &r.Signature); err != nil {
-			rows.Close()
-			return k, err
+			return err
 		}
 		r.Record = json.RawMessage(rec)
 		k.Membership = append(k.Membership, r)
-	}
-	rows.Close()
-	rows, err = s.st.DB.Query(`SELECT epoch, record, signature FROM epochs WHERE vault_id = ? ORDER BY epoch`, vaultID)
+		return nil
+	}, `SELECT version, record, signature FROM membership WHERE vault_id = ? ORDER BY version`, vaultID)
 	if err != nil {
 		return k, err
 	}
-	for rows.Next() {
+	err = eachRow(tx, func(rows *sql.Rows) error {
 		var r EpochRecord
 		var rec string
 		if err := rows.Scan(&r.Epoch, &rec, &r.Signature); err != nil {
-			rows.Close()
-			return k, err
+			return err
 		}
 		r.Record = json.RawMessage(rec)
 		k.Epochs = append(k.Epochs, r)
-	}
-	rows.Close()
-	rows, err = s.st.DB.Query(`SELECT epoch, sealed FROM envelopes WHERE vault_id = ? AND user_id = ? ORDER BY epoch`, vaultID, userID)
+		return nil
+	}, `SELECT epoch, record, signature FROM epochs WHERE vault_id = ? ORDER BY epoch`, vaultID)
 	if err != nil {
 		return k, err
 	}
-	defer rows.Close()
-	for rows.Next() {
+	if s.betweenKeyReads != nil {
+		s.betweenKeyReads()
+	}
+	err = eachRow(tx, func(rows *sql.Rows) error {
 		var e Envelope
 		if err := rows.Scan(&e.Epoch, &e.Sealed); err != nil {
-			return k, err
+			return err
 		}
 		k.Envelopes = append(k.Envelopes, e)
+		return nil
+	}, `SELECT epoch, sealed FROM envelopes WHERE vault_id = ? AND user_id = ? ORDER BY epoch`, vaultID, userID)
+	if err != nil {
+		return k, err
 	}
-	return k, rows.Err()
+	err = eachRow(tx, func(rows *sql.Rows) error {
+		var g GrantRecord
+		var rec string
+		if err := rows.Scan(&rec, &g.Signature); err != nil {
+			return err
+		}
+		g.Record = json.RawMessage(rec)
+		k.Grants = append(k.Grants, g)
+		return nil
+	}, `SELECT record, signature FROM grants WHERE vault_id = ? AND user_id = ?`, vaultID, userID)
+	return k, err
+}
+
+// eachRow calls fn for every row of a query made inside tx.
+func eachRow(tx *sql.Tx, fn func(*sql.Rows) error, query string, args ...any) error {
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := fn(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }
 
 // PutBlob stores an encrypted blob for a writing member.
 func (s *Service) PutBlob(vaultID, userID, blobID string, r io.Reader) (int64, error) {
-	role, err := s.Role(vaultID, userID)
+	role, status, err := s.Access(vaultID, userID)
 	if err != nil {
 		return 0, err
 	}
 	if !ids.Valid(blobID) {
 		return 0, ErrBadRequest
 	}
-	if !CanWrite(role) {
+	if !mayWrite(role, status) {
 		return 0, ErrForbidden
 	}
 	var n int
@@ -255,7 +324,8 @@ func (s *Service) PutBlob(vaultID, userID, blobID string, r io.Reader) (int64, e
 	case err != nil:
 		return 0, err
 	}
-	if _, err := s.st.DB.Exec(`INSERT INTO blobs (vault_id, id, size, created) VALUES (?,?,?,?)`, vaultID, blobID, size, store.Now()); err != nil {
+	// The upload took time; check again that the caller may still write.
+	if err := s.recordBlob(vaultID, userID, blobID, size); err != nil {
 		_ = s.blobs.Delete(vaultID, blobID)
 		return 0, err
 	}
@@ -275,4 +345,21 @@ func (s *Service) OpenBlob(vaultID, userID, blobID string) (io.ReadCloser, error
 		return nil, ErrNotFound
 	}
 	return rc, err
+}
+
+func (s *Service) recordBlob(vaultID, userID, blobID string, size int64) error {
+	tx, err := s.st.DB.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if ok, err := mayWriteTx(tx, vaultID, userID); err != nil {
+		return err
+	} else if !ok {
+		return ErrForbidden
+	}
+	if _, err := tx.Exec(`INSERT INTO blobs (vault_id, id, size, created) VALUES (?,?,?,?)`, vaultID, blobID, size, store.Now()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

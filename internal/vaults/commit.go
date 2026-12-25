@@ -43,7 +43,7 @@ func (c ChangeInput) valid() bool {
 // Commit applies each change on its own, in order. Accepted changes are
 // returned with their seq; published lists (vault, seq) to announce.
 func (s *Service) Commit(ctx context.Context, vaultID, userID, deviceID string, changes []ChangeInput) ([]Result, int64, error) {
-	role, err := s.Role(vaultID, userID)
+	role, status, err := s.Access(vaultID, userID)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -58,7 +58,7 @@ func (s *Service) Commit(ctx context.Context, vaultID, userID, deviceID string, 
 	results := make([]Result, 0, len(changes))
 	var head int64
 	for _, c := range changes {
-		if !CanWrite(role) {
+		if !mayWrite(role, status) {
 			results = append(results, Result{FileID: c.FileID, Error: "forbidden"})
 			continue
 		}
@@ -81,6 +81,13 @@ func (s *Service) commitOne(ctx context.Context, vaultID, userID, deviceID strin
 		return res, 0, err
 	}
 	defer tx.Rollback()
+	// A removal or demotion may have landed since Commit checked access.
+	if ok, err := mayWriteTx(tx, vaultID, userID); err != nil {
+		return res, 0, err
+	} else if !ok {
+		res.Error = "forbidden"
+		return res, 0, nil
+	}
 	var current int64
 	err = tx.QueryRow(`SELECT version FROM files WHERE vault_id = ? AND file_id = ?`, vaultID, c.FileID).Scan(&current)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -107,6 +114,16 @@ func (s *Service) commitOne(ctx context.Context, vaultID, userID, deviceID strin
 	}
 	if n == 0 {
 		res.Error = "bad_epoch"
+		return res, 0, nil
+	}
+	// After a rotation, writes under an older key would stay readable to
+	// whoever was removed; the writer must reload its keys first.
+	var newest int64
+	if err := tx.QueryRow(`SELECT MAX(epoch) FROM epochs WHERE vault_id = ?`, vaultID).Scan(&newest); err != nil {
+		return res, 0, err
+	}
+	if c.Epoch < newest {
+		res.Error = "stale_epoch"
 		return res, 0, nil
 	}
 	var seq int64
@@ -186,4 +203,58 @@ func (s *Service) MemberVaults(userID string, vaultIDs []string) []string {
 		}
 	}
 	return out
+}
+
+// Versions returns every change row of one file, oldest first. Any member,
+// pending ones included, may read it. An unknown file gives an empty list.
+func (s *Service) Versions(vaultID, userID, fileID string) ([]Change, error) {
+	if _, err := s.Role(vaultID, userID); err != nil {
+		return nil, err
+	}
+	if !ids.Valid(fileID) {
+		return nil, ErrBadRequest
+	}
+	rows, err := s.st.DB.Query(`SELECT seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, content_size, device_id, user_id, membership_version, signature, time FROM changes WHERE vault_id = ? AND file_id = ? ORDER BY version, seq`, vaultID, fileID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Change{}
+	for rows.Next() {
+		var c Change
+		if err := rows.Scan(&c.Seq, &c.FileID, &c.Version, &c.BaseVersion, &c.Epoch, &c.Deleted, &c.Meta, &c.ContentBlobID, &c.ContentSize, &c.DeviceID, &c.UserID, &c.MembershipVersion, &c.Signature, &c.Time); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// DeletedFile is one entry of GET /deleted.
+type DeletedFile struct {
+	FileID  string `json:"fileId"`
+	Version int64  `json:"version"`
+	Seq     int64  `json:"seq"`
+}
+
+// Deleted lists the files whose current version is a deletion, with the seq
+// of the deleting change, ordered by seq.
+func (s *Service) Deleted(vaultID, userID string) ([]DeletedFile, error) {
+	if _, err := s.Role(vaultID, userID); err != nil {
+		return nil, err
+	}
+	rows, err := s.st.DB.Query(`SELECT f.file_id, f.version, c.seq FROM files f JOIN changes c ON c.vault_id = f.vault_id AND c.file_id = f.file_id AND c.version = f.version WHERE f.vault_id = ? AND c.deleted = 1 ORDER BY c.seq`, vaultID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DeletedFile{}
+	for rows.Next() {
+		var d DeletedFile
+		if err := rows.Scan(&d.FileID, &d.Version, &d.Seq); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
 }
