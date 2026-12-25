@@ -83,6 +83,42 @@ func (s *Server) routeAuth() {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
+	s.mux.HandleFunc("POST /api/v1/auth/secrets", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			AuthKey string `json:"authKey"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		res, err := s.auth.Secrets(r.Context(), session(r), in.AuthKey)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	}))
+	s.mux.HandleFunc("POST /api/v1/auth/next-key", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		var in auth.NextKeyInput
+		if !readJSON(w, r, &in) {
+			return
+		}
+		if err := s.auth.SetNextKey(r.Context(), session(r), in); err != nil {
+			s.fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	s.mux.HandleFunc("POST /api/v1/auth/keys", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		var in auth.KeysInput
+		if !readJSON(w, r, &in) {
+			return
+		}
+		if err := s.auth.ReplaceKeys(r.Context(), session(r), in); err != nil {
+			s.fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
 	s.mux.HandleFunc("GET /api/v1/me", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
 		u, err := s.auth.Me(session(r))
 		if err != nil {

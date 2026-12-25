@@ -1,10 +1,12 @@
 package api
 
 import (
+	"encoding/base64"
 	"testing"
 	"time"
 
 	"github.com/tessera-notes/tessera-server/internal/config"
+	"github.com/tessera-notes/tessera-server/internal/secret"
 )
 
 func TestFirstSignupNeedsSetupCode(t *testing.T) {
@@ -192,5 +194,281 @@ func TestLoginRateLimit(t *testing.T) {
 	}
 	if r := s.login(a, "x"); r.status != 429 {
 		t.Fatal("limit should hold for the email even with the right key")
+	}
+}
+
+// withNextKey adds the three next-key fields to a sign-up body.
+func withNextKey(b map[string]any) map[string]any {
+	b["nextSignHash"], b["encNextKey"], b["encNextKeyRecovery"] = b64(32), b64(100), b64(100)
+	return b
+}
+
+func (s *testServer) secrets(token, authKey string) resp {
+	return s.do("POST", "/auth/secrets", token, map[string]any{"authKey": authKey})
+}
+
+// keysBody is a valid key replacement for the account.
+func keysBody(a account, newAuthKey string) map[string]any {
+	return map[string]any{
+		"authKey": a.authKey, "newKdfSalt": b64(16), "newAuthKey": newAuthKey,
+		"boxPublic": b64(32), "signPublic": b64(32),
+		"encPrivateMaster": b64(136), "encPrivateRecovery": b64(136), "recoveryAuth": b64(32),
+		"nextSignHash": b64(32), "encNextKey": b64(100), "encNextKeyRecovery": b64(100),
+		"encPreviousKeys": b64(200), "encPreviousKeysRecovery": b64(200),
+	}
+}
+
+// userColumns reads stored account columns that no endpoint returns.
+func (s *testServer) userColumns(id, columns string, dest ...any) {
+	s.t.Helper()
+	if err := s.store.DB.QueryRow(`SELECT `+columns+` FROM users WHERE id = ?`, id).Scan(dest...); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+func TestSignupWithNextKey(t *testing.T) {
+	s := newTestServer(t)
+	for _, field := range []string{"nextSignHash", "encNextKey", "encNextKeyRecovery"} {
+		body := withNextKey(signupBody("a@example.com", b64(32), s.setupCode))
+		delete(body, field)
+		if r := s.do("POST", "/auth/signup", "", body); r.status != 400 || r.body["error"] != "bad_request" {
+			t.Fatalf("without %s: %d %s", field, r.status, r.raw)
+		}
+	}
+	body := withNextKey(signupBody("a@example.com", b64(32), s.setupCode))
+	body["nextSignHash"] = b64(31)
+	if r := s.do("POST", "/auth/signup", "", body); r.status != 400 {
+		t.Fatalf("short hash: %d %s", r.status, r.raw)
+	}
+	body = withNextKey(signupBody("a@example.com", b64(32), s.setupCode))
+	r := s.do("POST", "/auth/signup", "", body)
+	if r.status != 200 {
+		t.Fatalf("signup: %d %s", r.status, r.raw)
+	}
+	token := r.body["token"].(string)
+	if me := s.do("GET", "/me", token, nil); me.body["nextSignHash"] != body["nextSignHash"] {
+		t.Fatalf("me: %s", me.raw)
+	}
+	sec := s.secrets(token, body["authKey"].(string))
+	if sec.status != 200 || sec.body["encNextKey"] != body["encNextKey"] || sec.body["encPreviousKeys"] != "" {
+		t.Fatalf("secrets: %d %s", sec.status, sec.raw)
+	}
+	var recovery string
+	s.userColumns(r.body["userId"].(string), "enc_next_key_recovery", &recovery)
+	if recovery != body["encNextKeyRecovery"] {
+		t.Fatal("recovery copy not stored")
+	}
+}
+
+func TestNextKeyBootstrapOnce(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	if me := s.do("GET", "/me", a.token, nil); me.body["nextSignHash"] != "" {
+		t.Fatalf("me before: %s", me.raw)
+	}
+	if r := s.login(a, "Phone"); r.body["encPreviousKeys"] != "" {
+		t.Fatalf("login: %s", r.raw)
+	}
+	body := map[string]any{"authKey": b64(32), "nextSignHash": b64(32), "encNextKey": b64(100)}
+	if r := s.do("POST", "/auth/next-key", a.token, body); r.status != 401 || r.body["error"] != "bad_credentials" {
+		t.Fatalf("wrong key: %d %s", r.status, r.raw)
+	}
+	body["authKey"] = a.authKey
+	for field, bad := range map[string]string{"nextSignHash": b64(31), "encNextKey": ""} {
+		b := map[string]any{"authKey": a.authKey, "nextSignHash": b64(32), "encNextKey": b64(100)}
+		b[field] = bad
+		if r := s.do("POST", "/auth/next-key", a.token, b); r.status != 400 {
+			t.Fatalf("bad %s: %d %s", field, r.status, r.raw)
+		}
+	}
+	if r := s.do("POST", "/auth/next-key", a.token, body); r.status != 204 {
+		t.Fatalf("set: %d %s", r.status, r.raw)
+	}
+	again := map[string]any{"authKey": a.authKey, "nextSignHash": b64(32), "encNextKey": b64(100)}
+	if r := s.do("POST", "/auth/next-key", a.token, again); r.status != 409 || r.body["error"] != "already_set" {
+		t.Fatalf("second: %d %s", r.status, r.raw)
+	}
+	if me := s.do("GET", "/me", a.token, nil); me.body["nextSignHash"] != body["nextSignHash"] {
+		t.Fatalf("me after: %s", me.raw)
+	}
+	if r := s.secrets(a.token, a.authKey); r.body["encNextKey"] != body["encNextKey"] {
+		t.Fatalf("secrets: %s", r.raw)
+	}
+}
+
+func TestSecretsNeedPassword(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	if r := s.secrets("", a.authKey); r.status != 401 {
+		t.Fatalf("no session: %d", r.status)
+	}
+	if r := s.secrets(a.token, b64(32)); r.status != 401 || r.body["error"] != "bad_credentials" {
+		t.Fatalf("wrong key: %d %s", r.status, r.raw)
+	}
+	body := keysBody(a, b64(32))
+	if r := s.do("POST", "/auth/keys", a.token, body); r.status != 204 {
+		t.Fatalf("replace: %d %s", r.status, r.raw)
+	}
+	r := s.secrets(a.token, body["newAuthKey"].(string))
+	if r.status != 200 || r.body["encNextKey"] != body["encNextKey"] || r.body["encPreviousKeys"] != body["encPreviousKeys"] {
+		t.Fatalf("secrets: %d %s", r.status, r.raw)
+	}
+}
+
+func TestSecretsAndKeysRateLimited(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	bad := a
+	bad.authKey = b64(32)
+	attempts := []func() resp{
+		func() resp { return s.secrets(a.token, bad.authKey) },
+		func() resp {
+			return s.do("POST", "/auth/next-key", a.token, map[string]any{"authKey": bad.authKey, "nextSignHash": b64(32), "encNextKey": b64(100)})
+		},
+		func() resp { return s.do("POST", "/auth/keys", a.token, keysBody(bad, b64(32))) },
+	}
+	for i := 0; i < 10; i++ {
+		if r := attempts[i%3](); r.status != 401 {
+			t.Fatalf("attempt %d: %d %s", i, r.status, r.raw)
+		}
+	}
+	for i, try := range attempts {
+		if r := try(); r.status != 429 || r.body["error"] != "rate_limited" {
+			t.Fatalf("endpoint %d: %d %s", i, r.status, r.raw)
+		}
+	}
+	// The budget is the login one.
+	if r := s.login(a, "x"); r.status != 429 {
+		t.Fatalf("login: %d", r.status)
+	}
+}
+
+func TestReplaceKeys(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	other := s.login(a, "Phone").body["token"].(string)
+	b := s.signup("b@example.com")
+	newKey := b64(32)
+
+	wrong := keysBody(a, newKey)
+	wrong["authKey"] = b64(32)
+	if r := s.do("POST", "/auth/keys", a.token, wrong); r.status != 401 || r.body["error"] != "bad_credentials" {
+		t.Fatalf("wrong key: %d %s", r.status, r.raw)
+	}
+	for field := range keysBody(a, newKey) {
+		if field == "authKey" {
+			continue
+		}
+		body := keysBody(a, newKey)
+		body[field] = ""
+		if r := s.do("POST", "/auth/keys", a.token, body); r.status != 400 || r.body["error"] != "bad_request" {
+			t.Fatalf("empty %s: %d %s", field, r.status, r.raw)
+		}
+	}
+	if r := s.do("GET", "/me", other, nil); r.status != 200 {
+		t.Fatalf("a refused replacement signed out a device: %d", r.status)
+	}
+
+	body := keysBody(a, newKey)
+	if r := s.do("POST", "/auth/keys", a.token, body); r.status != 204 {
+		t.Fatalf("replace: %d %s", r.status, r.raw)
+	}
+	if r := s.do("GET", "/me", other, nil); r.status != 401 || r.body["error"] != "session_revoked" {
+		t.Fatalf("other device: %d %s", r.status, r.raw)
+	}
+	me := s.do("GET", "/me", a.token, nil)
+	if me.status != 200 || me.body["boxPublic"] != body["boxPublic"] || me.body["signPublic"] != body["signPublic"] || me.body["nextSignHash"] != body["nextSignHash"] {
+		t.Fatalf("me: %d %s", me.status, me.raw)
+	}
+	var devs []any
+	list := s.do("GET", "/devices", a.token, nil)
+	if err := jsonUnmarshal(list.raw, &devs); err != nil || len(devs) != 1 {
+		t.Fatalf("devices: %s", list.raw)
+	}
+	if r := s.do("GET", "/me", b.token, nil); r.status != 200 {
+		t.Fatalf("another user was signed out: %d", r.status)
+	}
+	if r := s.login(a, "old"); r.status != 401 {
+		t.Fatal("old key still works")
+	}
+	a.authKey = newKey
+	r := s.login(a, "new")
+	if r.status != 200 || r.body["encPrivateMaster"] != body["encPrivateMaster"] || r.body["encPreviousKeys"] != body["encPreviousKeys"] {
+		t.Fatalf("login: %d %s", r.status, r.raw)
+	}
+	if p := s.do("POST", "/auth/prelogin", "", map[string]any{"email": a.email}); p.body["kdfSalt"] != body["newKdfSalt"] {
+		t.Fatalf("salt: %s", p.raw)
+	}
+	var encRecovery, recoveryHash, nextRecovery, previousRecovery string
+	s.userColumns(a.userID, "enc_private_recovery, recovery_auth_hash, enc_next_key_recovery, enc_previous_keys_recovery", &encRecovery, &recoveryHash, &nextRecovery, &previousRecovery)
+	recovery, _ := base64.RawURLEncoding.DecodeString(body["recoveryAuth"].(string))
+	if encRecovery != body["encPrivateRecovery"] || !secret.Verify(recovery, recoveryHash) || nextRecovery != body["encNextKeyRecovery"] || previousRecovery != body["encPreviousKeysRecovery"] {
+		t.Fatal("recovery copies not replaced")
+	}
+}
+
+func TestReplaceKeysSamePasswordRefused(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	other := s.login(a, "Phone").body["token"].(string)
+	if r := s.do("POST", "/auth/keys", a.token, keysBody(a, a.authKey)); r.status != 400 || r.body["error"] != "bad_request" {
+		t.Fatalf("same password: %d %s", r.status, r.raw)
+	}
+	if r := s.do("GET", "/me", other, nil); r.status != 200 {
+		t.Fatalf("other device signed out: %d", r.status)
+	}
+}
+
+func TestPasswordChangeRewrapsNextAndPrevious(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	change := func(extra map[string]any) (resp, string) {
+		newKey := b64(32)
+		body := map[string]any{"authKey": a.authKey, "newKdfSalt": b64(16), "newAuthKey": newKey, "newEncPrivateMaster": b64(136)}
+		for k, v := range extra {
+			body[k] = v
+		}
+		return s.do("POST", "/auth/password", a.token, body), newKey
+	}
+	refused := func(name string, extra map[string]any) {
+		t.Helper()
+		if r, _ := change(extra); r.status != 400 || r.body["error"] != "bad_request" {
+			t.Fatalf("%s: %d %s", name, r.status, r.raw)
+		}
+	}
+	accepted := func(extra map[string]any) {
+		t.Helper()
+		r, newKey := change(extra)
+		if r.status != 204 {
+			t.Fatalf("change: %d %s", r.status, r.raw)
+		}
+		a.authKey = newKey
+	}
+	refused("next without a next key", map[string]any{"newEncNextKey": b64(100)})
+	refused("previous without previous keys", map[string]any{"newEncPreviousKeys": b64(200)})
+
+	if r := s.do("POST", "/auth/next-key", a.token, map[string]any{"authKey": a.authKey, "nextSignHash": b64(32), "encNextKey": b64(100)}); r.status != 204 {
+		t.Fatalf("next key: %d %s", r.status, r.raw)
+	}
+	refused("next key missing", nil)
+	refused("previous without previous keys", map[string]any{"newEncNextKey": b64(100), "newEncPreviousKeys": b64(200)})
+	refused("malformed next key", map[string]any{"newEncNextKey": "!!"})
+	next := b64(100)
+	accepted(map[string]any{"newEncNextKey": next})
+	if r := s.secrets(a.token, a.authKey); r.body["encNextKey"] != next || r.body["encPreviousKeys"] != "" {
+		t.Fatalf("secrets: %s", r.raw)
+	}
+
+	body := keysBody(a, b64(32))
+	if r := s.do("POST", "/auth/keys", a.token, body); r.status != 204 {
+		t.Fatalf("replace: %d %s", r.status, r.raw)
+	}
+	a.authKey = body["newAuthKey"].(string)
+	refused("previous keys missing", map[string]any{"newEncNextKey": b64(100)})
+	refused("next key missing", map[string]any{"newEncPreviousKeys": b64(200)})
+	next, previous := b64(100), b64(200)
+	accepted(map[string]any{"newEncNextKey": next, "newEncPreviousKeys": previous})
+	if r := s.secrets(a.token, a.authKey); r.body["encNextKey"] != next || r.body["encPreviousKeys"] != previous {
+		t.Fatalf("secrets: %s", r.raw)
 	}
 }

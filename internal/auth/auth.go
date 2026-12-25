@@ -2,6 +2,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -27,6 +28,7 @@ var (
 	ErrRateLimited       = errors.New("rate_limited")
 	ErrRevoked           = errors.New("session_revoked")
 	ErrNotFound          = errors.New("not_found")
+	ErrAlreadySet        = errors.New("already_set")
 )
 
 // KDF describes the client's password derivation parameters.
@@ -57,6 +59,10 @@ type SignupInput struct {
 	EncPrivateMaster   string `json:"encPrivateMaster"`
 	EncPrivateRecovery string `json:"encPrivateRecovery"`
 	RecoveryAuth       string `json:"recoveryAuth"`
+	// The next-key fields are all present or all absent.
+	NextSignHash       string `json:"nextSignHash"`
+	EncNextKey         string `json:"encNextKey"`
+	EncNextKeyRecovery string `json:"encNextKeyRecovery"`
 	SetupCode          string `json:"setupCode"`
 	Device             Device `json:"device"`
 }
@@ -75,6 +81,8 @@ type User struct {
 	IsAdmin    bool   `json:"isAdmin"`
 	BoxPublic  string `json:"boxPublic"`
 	SignPublic string `json:"signPublic"`
+	// NextSignHash is the hash of the committed next sign key, "" when none.
+	NextSignHash string `json:"nextSignHash"`
 }
 
 // Service implements the account operations.
@@ -94,9 +102,14 @@ type ValidationError struct{ Field string }
 
 func (e ValidationError) Error() string { return "bad_request: " + e.Field }
 
+// decodeLen reports whether s is base64url of n bytes; n == 0 means any
+// non-empty value up to 4096 bytes.
 func decodeLen(s string, n int) bool {
 	b, err := base64.RawURLEncoding.DecodeString(s)
-	return err == nil && (n == 0 && len(b) > 0 && len(b) <= 4096 || len(b) == n)
+	if n == 0 {
+		return err == nil && len(b) > 0 && len(b) <= 4096
+	}
+	return err == nil && len(b) == n
 }
 
 func normEmail(e string) string { return strings.ToLower(strings.TrimSpace(e)) }
@@ -128,6 +141,17 @@ func (in *SignupInput) validate() error {
 		return ValidationError{"recoveryAuth"}
 	case !validDevice(in.Device):
 		return ValidationError{"device"}
+	}
+	if in.NextSignHash == "" && in.EncNextKey == "" && in.EncNextKeyRecovery == "" {
+		return nil
+	}
+	switch {
+	case !decodeLen(in.NextSignHash, 32):
+		return ValidationError{"nextSignHash"}
+	case !decodeLen(in.EncNextKey, 0):
+		return ValidationError{"encNextKey"}
+	case !decodeLen(in.EncNextKeyRecovery, 0):
+		return ValidationError{"encNextKeyRecovery"}
 	}
 	return nil
 }
@@ -175,8 +199,8 @@ func (s *Service) Signup(ctx context.Context, in SignupInput) (Session, bool, er
 		return Session{}, false, ErrEmailTaken
 	}
 	userID, now := ids.New(), store.Now()
-	if _, err := tx.Exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, is_admin, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		userID, in.Email, in.KdfSalt, string(kdf), authHash, in.BoxPublic, in.SignPublic, in.EncPrivateMaster, in.EncPrivateRecovery, recoveryHash, first, now); err != nil {
+	if _, err := tx.Exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, next_sign_hash, enc_next_key, enc_next_key_recovery, is_admin, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		userID, in.Email, in.KdfSalt, string(kdf), authHash, in.BoxPublic, in.SignPublic, in.EncPrivateMaster, in.EncPrivateRecovery, recoveryHash, in.NextSignHash, in.EncNextKey, in.EncNextKeyRecovery, first, now); err != nil {
 		return Session{}, false, err
 	}
 	if first {
@@ -230,6 +254,7 @@ type LoginResult struct {
 	EncPrivateMaster string `json:"encPrivateMaster"`
 	BoxPublic        string `json:"boxPublic"`
 	SignPublic       string `json:"signPublic"`
+	EncPreviousKeys  string `json:"encPreviousKeys"`
 }
 
 // Login checks the client's authKey and opens a new device session.
@@ -247,8 +272,8 @@ func (s *Service) Login(ctx context.Context, email, authKeyB64 string, d Device)
 	}
 	var res LoginResult
 	var hash string
-	err = s.st.DB.QueryRow(`SELECT id, auth_hash, enc_private_master, box_public, sign_public FROM users WHERE email = ?`, email).
-		Scan(&res.UserID, &hash, &res.EncPrivateMaster, &res.BoxPublic, &res.SignPublic)
+	err = s.st.DB.QueryRow(`SELECT id, auth_hash, enc_private_master, box_public, sign_public, enc_previous_keys FROM users WHERE email = ?`, email).
+		Scan(&res.UserID, &hash, &res.EncPrivateMaster, &res.BoxPublic, &res.SignPublic, &res.EncPreviousKeys)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return LoginResult{}, err
 	}
@@ -292,15 +317,75 @@ func (s *Service) Logout(sess Session) error {
 	return err
 }
 
-// PasswordInput is the password change request.
+// checkPassword verifies the signed-in user's authKey under the login rate
+// limit and returns the stored hash it matched. A write that depends on the
+// check must still find that hash inside its transaction.
+func (s *Service) checkPassword(sess Session, authKeyB64 string) (string, error) {
+	var email, hash string
+	if err := s.st.DB.QueryRow(`SELECT email, auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&email, &hash); err != nil {
+		return "", err
+	}
+	if s.limiter.blocked(email) {
+		return "", ErrRateLimited
+	}
+	authKey, err := base64.RawURLEncoding.DecodeString(authKeyB64)
+	if err != nil {
+		authKey = nil
+	}
+	if !secret.Verify(authKey, hash) {
+		s.limiter.fail(email)
+		return "", ErrBadCredentials
+	}
+	return hash, nil
+}
+
+// beginAsUser opens a transaction and fails with ErrBadCredentials when the
+// password changed since hash was read.
+func (s *Service) beginAsUser(ctx context.Context, sess Session, hash string) (*sql.Tx, error) {
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	var current string
+	if err := tx.QueryRow(`SELECT auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&current); err != nil {
+		tx.Rollback()
+		return nil, err
+	}
+	if current != hash {
+		tx.Rollback()
+		return nil, ErrBadCredentials
+	}
+	return tx, nil
+}
+
+func signOutOthers(tx *sql.Tx, sess Session) error {
+	// Sessions go with their devices.
+	_, err := tx.Exec(`DELETE FROM devices WHERE user_id = ? AND id != ?`, sess.UserID, sess.DeviceID)
+	return err
+}
+
+// PasswordInput is the password change request. The next key and previous
+// keys are wrapped under the password, so each is required exactly when the
+// account has one.
 type PasswordInput struct {
 	AuthKey             string `json:"authKey"`
 	NewKdfSalt          string `json:"newKdfSalt"`
 	NewAuthKey          string `json:"newAuthKey"`
 	NewEncPrivateMaster string `json:"newEncPrivateMaster"`
+	NewEncNextKey       string `json:"newEncNextKey"`
+	NewEncPreviousKeys  string `json:"newEncPreviousKeys"`
 }
 
-// ChangePassword replaces the auth key and encrypted private key and signs
+// rewrapped reports whether next is a valid replacement for stored: a blob
+// where the account has one, nothing where it has none.
+func rewrapped(stored, next string) bool {
+	if stored == "" {
+		return next == ""
+	}
+	return decodeLen(next, 0)
+}
+
+// ChangePassword replaces the auth key and the wrapped private keys and signs
 // out every other device of the user.
 func (s *Service) ChangePassword(ctx context.Context, sess Session, in PasswordInput) error {
 	if !decodeLen(in.NewKdfSalt, 16) || !decodeLen(in.NewAuthKey, 32) || !decodeLen(in.NewEncPrivateMaster, 0) {
@@ -316,15 +401,167 @@ func (s *Service) ChangePassword(ctx context.Context, sess Session, in PasswordI
 	}
 	newKey, _ := base64.RawURLEncoding.DecodeString(in.NewAuthKey)
 	newHash := secret.Hash(newKey)
-	tx, err := s.st.DB.BeginTx(ctx, nil)
+	tx, err := s.beginAsUser(ctx, sess, hash)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE users SET kdf_salt = ?, auth_hash = ?, enc_private_master = ? WHERE id = ?`, in.NewKdfSalt, newHash, in.NewEncPrivateMaster, sess.UserID); err != nil {
+	var nextKey, previousKeys string
+	if err := tx.QueryRow(`SELECT enc_next_key, enc_previous_keys FROM users WHERE id = ?`, sess.UserID).Scan(&nextKey, &previousKeys); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM devices WHERE user_id = ? AND id != ?`, sess.UserID, sess.DeviceID); err != nil {
+	if !rewrapped(nextKey, in.NewEncNextKey) {
+		return ValidationError{"newEncNextKey"}
+	}
+	if !rewrapped(previousKeys, in.NewEncPreviousKeys) {
+		return ValidationError{"newEncPreviousKeys"}
+	}
+	if _, err := tx.Exec(`UPDATE users SET kdf_salt = ?, auth_hash = ?, enc_private_master = ?, enc_next_key = ?, enc_previous_keys = ? WHERE id = ?`,
+		in.NewKdfSalt, newHash, in.NewEncPrivateMaster, in.NewEncNextKey, in.NewEncPreviousKeys, sess.UserID); err != nil {
+		return err
+	}
+	if err := signOutOthers(tx, sess); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SecretsResult holds the wrapped keys that need the password again.
+type SecretsResult struct {
+	EncNextKey      string `json:"encNextKey"`
+	EncPreviousKeys string `json:"encPreviousKeys"`
+}
+
+// Secrets returns the wrapped next key and previous keys.
+func (s *Service) Secrets(ctx context.Context, sess Session, authKey string) (SecretsResult, error) {
+	hash, err := s.checkPassword(sess, authKey)
+	if err != nil {
+		return SecretsResult{}, err
+	}
+	tx, err := s.beginAsUser(ctx, sess, hash)
+	if err != nil {
+		return SecretsResult{}, err
+	}
+	defer tx.Rollback()
+	var res SecretsResult
+	err = tx.QueryRow(`SELECT enc_next_key, enc_previous_keys FROM users WHERE id = ?`, sess.UserID).Scan(&res.EncNextKey, &res.EncPreviousKeys)
+	return res, err
+}
+
+// NextKeyInput commits a next key for an account that has none.
+type NextKeyInput struct {
+	AuthKey      string `json:"authKey"`
+	NextSignHash string `json:"nextSignHash"`
+	EncNextKey   string `json:"encNextKey"`
+}
+
+// SetNextKey stores the first next key of an account.
+func (s *Service) SetNextKey(ctx context.Context, sess Session, in NextKeyInput) error {
+	if !decodeLen(in.NextSignHash, 32) {
+		return ValidationError{"nextSignHash"}
+	}
+	if !decodeLen(in.EncNextKey, 0) {
+		return ValidationError{"encNextKey"}
+	}
+	hash, err := s.checkPassword(sess, in.AuthKey)
+	if err != nil {
+		return err
+	}
+	tx, err := s.beginAsUser(ctx, sess, hash)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE users SET next_sign_hash = ?, enc_next_key = ? WHERE id = ? AND next_sign_hash = ''`, in.NextSignHash, in.EncNextKey, sess.UserID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrAlreadySet
+	}
+	return tx.Commit()
+}
+
+// KeysInput replaces the account keys and the password together.
+type KeysInput struct {
+	AuthKey                 string `json:"authKey"`
+	NewKdfSalt              string `json:"newKdfSalt"`
+	NewAuthKey              string `json:"newAuthKey"`
+	BoxPublic               string `json:"boxPublic"`
+	SignPublic              string `json:"signPublic"`
+	EncPrivateMaster        string `json:"encPrivateMaster"`
+	EncPrivateRecovery      string `json:"encPrivateRecovery"`
+	RecoveryAuth            string `json:"recoveryAuth"`
+	NextSignHash            string `json:"nextSignHash"`
+	EncNextKey              string `json:"encNextKey"`
+	EncNextKeyRecovery      string `json:"encNextKeyRecovery"`
+	EncPreviousKeys         string `json:"encPreviousKeys"`
+	EncPreviousKeysRecovery string `json:"encPreviousKeysRecovery"`
+}
+
+func (in *KeysInput) validate() error {
+	switch {
+	case !decodeLen(in.NewKdfSalt, 16):
+		return ValidationError{"newKdfSalt"}
+	case !decodeLen(in.NewAuthKey, 32):
+		return ValidationError{"newAuthKey"}
+	case !decodeLen(in.BoxPublic, 32):
+		return ValidationError{"boxPublic"}
+	case !decodeLen(in.SignPublic, 32):
+		return ValidationError{"signPublic"}
+	case !decodeLen(in.EncPrivateMaster, 0):
+		return ValidationError{"encPrivateMaster"}
+	case !decodeLen(in.EncPrivateRecovery, 0):
+		return ValidationError{"encPrivateRecovery"}
+	case !decodeLen(in.RecoveryAuth, 32):
+		return ValidationError{"recoveryAuth"}
+	case !decodeLen(in.NextSignHash, 32):
+		return ValidationError{"nextSignHash"}
+	case !decodeLen(in.EncNextKey, 0):
+		return ValidationError{"encNextKey"}
+	case !decodeLen(in.EncNextKeyRecovery, 0):
+		return ValidationError{"encNextKeyRecovery"}
+	case !decodeLen(in.EncPreviousKeys, 0):
+		return ValidationError{"encPreviousKeys"}
+	case !decodeLen(in.EncPreviousKeysRecovery, 0):
+		return ValidationError{"encPreviousKeysRecovery"}
+	}
+	return nil
+}
+
+// ReplaceKeys replaces every key and the password in one step and signs out
+// every other device of the user.
+func (s *Service) ReplaceKeys(ctx context.Context, sess Session, in KeysInput) error {
+	if err := in.validate(); err != nil {
+		return err
+	}
+	hash, err := s.checkPassword(sess, in.AuthKey)
+	if err != nil {
+		return err
+	}
+	current, _ := base64.RawURLEncoding.DecodeString(in.AuthKey)
+	newKey, _ := base64.RawURLEncoding.DecodeString(in.NewAuthKey)
+	if bytes.Equal(current, newKey) {
+		return ValidationError{"newAuthKey"}
+	}
+	recovery, _ := base64.RawURLEncoding.DecodeString(in.RecoveryAuth)
+	newHash, recoveryHash := secret.Hash(newKey), secret.Hash(recovery)
+	tx, err := s.beginAsUser(ctx, sess, hash)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE users SET kdf_salt = ?, auth_hash = ?, box_public = ?, sign_public = ?, enc_private_master = ?, enc_private_recovery = ?, recovery_auth_hash = ?,
+		next_sign_hash = ?, enc_next_key = ?, enc_next_key_recovery = ?, enc_previous_keys = ?, enc_previous_keys_recovery = ? WHERE id = ?`,
+		in.NewKdfSalt, newHash, in.BoxPublic, in.SignPublic, in.EncPrivateMaster, in.EncPrivateRecovery, recoveryHash,
+		in.NextSignHash, in.EncNextKey, in.EncNextKeyRecovery, in.EncPreviousKeys, in.EncPreviousKeysRecovery, sess.UserID); err != nil {
+		return err
+	}
+	if err := signOutOthers(tx, sess); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -333,7 +570,7 @@ func (s *Service) ChangePassword(ctx context.Context, sess Session, in PasswordI
 // Me returns the caller's account.
 func (s *Service) Me(sess Session) (User, error) {
 	u := User{UserID: sess.UserID}
-	err := s.st.DB.QueryRow(`SELECT email, is_admin, box_public, sign_public FROM users WHERE id = ?`, sess.UserID).Scan(&u.Email, &u.IsAdmin, &u.BoxPublic, &u.SignPublic)
+	err := s.st.DB.QueryRow(`SELECT email, is_admin, box_public, sign_public, next_sign_hash FROM users WHERE id = ?`, sess.UserID).Scan(&u.Email, &u.IsAdmin, &u.BoxPublic, &u.SignPublic, &u.NextSignHash)
 	return u, err
 }
 
