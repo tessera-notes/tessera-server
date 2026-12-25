@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -90,6 +91,9 @@ type Service struct {
 	st         *store.Store
 	signupMode func() string
 	limiter    *limiter
+	// afterVerify, when set by a test, runs between Login's password check
+	// and its transaction.
+	afterVerify func()
 }
 
 // New creates the service. signupMode returns "open", "invite" or "closed".
@@ -263,9 +267,6 @@ func (s *Service) Login(ctx context.Context, email, authKeyB64 string, d Device)
 	if !validDevice(d) {
 		return LoginResult{}, ValidationError{"device"}
 	}
-	if s.limiter.blocked(email) {
-		return LoginResult{}, ErrRateLimited
-	}
 	authKey, err := base64.RawURLEncoding.DecodeString(authKeyB64)
 	if err != nil {
 		authKey = nil
@@ -278,11 +279,14 @@ func (s *Service) Login(ctx context.Context, email, authKeyB64 string, d Device)
 		return LoginResult{}, err
 	}
 	// Verify runs Argon2id even for unknown emails so timing matches.
-	if !secret.Verify(authKey, hash) || err != nil {
-		s.limiter.fail(email)
-		return LoginResult{}, ErrBadCredentials
+	if err := s.verify(email, authKey, hash); err != nil {
+		return LoginResult{}, err
 	}
-	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if s.afterVerify != nil {
+		s.afterVerify()
+	}
+	// A password change or key replacement may have committed since.
+	tx, err := s.beginAsUser(ctx, Session{UserID: res.UserID}, hash)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -317,6 +321,21 @@ func (s *Service) Logout(sess Session) error {
 	return err
 }
 
+// verify checks authKey against hash under the rate limit of email. The
+// attempt is counted before the slow check, so parallel guesses cannot pass
+// the limit together, and given back when the key turns out to be right.
+func (s *Service) verify(email string, authKey []byte, hash string) error {
+	at, ok := s.limiter.reserve(email)
+	if !ok {
+		return ErrRateLimited
+	}
+	if !secret.Verify(authKey, hash) {
+		return ErrBadCredentials
+	}
+	s.limiter.release(email, at)
+	return nil
+}
+
 // checkPassword verifies the signed-in user's authKey under the login rate
 // limit and returns the stored hash it matched. A write that depends on the
 // check must still find that hash inside its transaction.
@@ -325,16 +344,12 @@ func (s *Service) checkPassword(sess Session, authKeyB64 string) (string, error)
 	if err := s.st.DB.QueryRow(`SELECT email, auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&email, &hash); err != nil {
 		return "", err
 	}
-	if s.limiter.blocked(email) {
-		return "", ErrRateLimited
-	}
 	authKey, err := base64.RawURLEncoding.DecodeString(authKeyB64)
 	if err != nil {
 		authKey = nil
 	}
-	if !secret.Verify(authKey, hash) {
-		s.limiter.fail(email)
-		return "", ErrBadCredentials
+	if err := s.verify(email, authKey, hash); err != nil {
+		return "", err
 	}
 	return hash, nil
 }
@@ -610,7 +625,7 @@ func (s *Service) DeleteDevice(sess Session, id string) error {
 	return nil
 }
 
-// limiter counts failures per key in a sliding window.
+// limiter counts failed and in-flight attempts per key in a sliding window.
 type limiter struct {
 	mu     sync.Mutex
 	max    int
@@ -637,15 +652,25 @@ func (l *limiter) prune(key string, now time.Time) []time.Time {
 	return kept
 }
 
-func (l *limiter) blocked(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.prune(key, time.Now())) >= l.max
-}
-
-func (l *limiter) fail(key string) {
+// reserve counts an attempt against key unless the window is already full.
+func (l *limiter) reserve(key string) (time.Time, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
-	l.hits[key] = append(l.prune(key, now), now)
+	hits := l.prune(key, now)
+	if len(hits) >= l.max {
+		return time.Time{}, false
+	}
+	l.hits[key] = append(hits, now)
+	return now, true
+}
+
+// release takes back a reserved attempt that did not fail.
+func (l *limiter) release(key string, at time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if i := slices.Index(l.hits[key], at); i >= 0 {
+		l.hits[key] = slices.Delete(l.hits[key], i, i+1)
+	}
+	l.prune(key, time.Now())
 }

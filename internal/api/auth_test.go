@@ -365,6 +365,15 @@ func TestReplaceKeys(t *testing.T) {
 			t.Fatalf("empty %s: %d %s", field, r.status, r.raw)
 		}
 	}
+	for field, size := range map[string]int{"newKdfSalt": 16, "newAuthKey": 32, "boxPublic": 32, "signPublic": 32, "recoveryAuth": 32, "nextSignHash": 32} {
+		for _, n := range []int{size - 1, size + 1} {
+			body := keysBody(a, newKey)
+			body[field] = b64(n)
+			if r := s.do("POST", "/auth/keys", a.token, body); r.status != 400 || r.body["error"] != "bad_request" {
+				t.Fatalf("%s of %d bytes: %d %s", field, n, r.status, r.raw)
+			}
+		}
+	}
 	if r := s.do("GET", "/me", other, nil); r.status != 200 {
 		t.Fatalf("a refused replacement signed out a device: %d", r.status)
 	}
@@ -404,6 +413,47 @@ func TestReplaceKeys(t *testing.T) {
 	recovery, _ := base64.RawURLEncoding.DecodeString(body["recoveryAuth"].(string))
 	if encRecovery != body["encPrivateRecovery"] || !secret.Verify(recovery, recoveryHash) || nextRecovery != body["encNextKeyRecovery"] || previousRecovery != body["encPreviousKeysRecovery"] {
 		t.Fatal("recovery copies not replaced")
+	}
+}
+
+func TestConcurrentGuessesStayWithinTheLimit(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	bad := a
+	bad.authKey = b64(32)
+	attempts := []func() resp{
+		func() resp { return s.login(bad, "x") },
+		func() resp { return s.secrets(a.token, bad.authKey) },
+		func() resp {
+			return s.do("POST", "/auth/next-key", a.token, map[string]any{"authKey": bad.authKey, "nextSignHash": b64(32), "encNextKey": b64(100)})
+		},
+		func() resp { return s.do("POST", "/auth/keys", a.token, keysBody(bad, b64(32))) },
+		func() resp {
+			return s.do("POST", "/auth/password", a.token, map[string]any{"authKey": bad.authKey, "newKdfSalt": b64(16), "newAuthKey": b64(32), "newEncPrivateMaster": b64(136)})
+		},
+	}
+	// Request bodies use the shared random source and t, both safe here.
+	status := make(chan int, 30)
+	start := make(chan struct{})
+	for i := range cap(status) {
+		go func() {
+			<-start
+			status <- attempts[i%len(attempts)]().status
+		}()
+	}
+	close(start)
+	verified := 0
+	for range cap(status) {
+		switch code := <-status; code {
+		case 401:
+			verified++
+		case 429:
+		default:
+			t.Errorf("unexpected status %d", code)
+		}
+	}
+	if verified > 10 {
+		t.Fatalf("%d guesses were checked, limit 10", verified)
 	}
 }
 
