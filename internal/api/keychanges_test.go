@@ -118,6 +118,15 @@ func commitNextRecord(vault string, version int, userID, role, box, sign, next s
 		"boxPublic": box, "signPublic": sign, "nextSignHash": next}
 }
 
+// withRequest embeds in a commit-next record the member's request that
+// matches it.
+func withRequest(rec map[string]any) map[string]any {
+	r := keyChangeRecord(rec["vaultId"].(string), rec["userId"].(string), "commit-next", regKeys{next: rec["nextSignHash"].(string)})
+	r["oldSignPublic"] = rec["signPublic"]
+	rec["request"] = map[string]any{"record": r, "signature": b64(64)}
+	return rec
+}
+
 func (s *testServer) postRecord(a account, vault string, rec map[string]any) resp {
 	s.t.Helper()
 	return s.do("POST", "/vaults/"+vault+"/membership", a.token, map[string]any{"version": rec["version"], "record": rec, "signature": b64(64)})
@@ -213,7 +222,7 @@ func TestKeyChangeRequestLifecycle(t *testing.T) {
 		t.Fatalf("commit-next listed: %v", l)
 	}
 	box, sign := keysOf(c.userID)
-	if r := s.postRecord(a, v, commitNextRecord(v, 5, c.userID, "reader", box, sign, nc)); r.status != 204 {
+	if r := s.postRecord(a, v, withRequest(commitNextRecord(v, 5, c.userID, "reader", box, sign, nc))); r.status != 204 {
 		t.Fatalf("commit-next: %d %s", r.status, r.raw)
 	}
 	if l := s.keyChanges(a, v); len(l) != 0 {

@@ -552,7 +552,7 @@ func TestAddAfterInviteeRegistersNextKey(t *testing.T) {
 		t.Fatalf("add with the accepted commitment: %d %s", r.status, r.raw)
 	}
 	box, sign := keysOf(c.userID)
-	if r := s.postRecord(a, v, commitNextRecord(v, 3, c.userID, "reader", box, sign, nc)); r.status != 204 {
+	if r := s.postRecord(a, v, withRequest(commitNextRecord(v, 3, c.userID, "reader", box, sign, nc))); r.status != 204 {
 		t.Fatalf("commit-next after the add: %d %s", r.status, r.raw)
 	}
 }

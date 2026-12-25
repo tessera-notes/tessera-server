@@ -450,7 +450,7 @@ func TestCommitNextBinding(t *testing.T) {
 	bb, bs := keysOf(b.userID)
 	cb, cs := keysOf(c.userID)
 	for name, next := range map[string]string{"empty": "", "any": b64(32)} {
-		if r := s.postRecord(a, v, commitNextRecord(v, 4, c.userID, "reader", cb, cs, next)); r.status != 400 {
+		if r := s.postRecord(a, v, withRequest(commitNextRecord(v, 4, c.userID, "reader", cb, cs, next))); r.status != 400 {
 			t.Fatalf("no registered commitment, %s: %d %s", name, r.status, r.raw)
 		}
 	}
@@ -461,7 +461,7 @@ func TestCommitNextBinding(t *testing.T) {
 		"other sign":   commitNextRecord(v, 4, b.userID, "editor", bb, b64(32), nb),
 		"role changed": commitNextRecord(v, 4, b.userID, "reader", bb, bs, nb),
 	} {
-		if r := s.postRecord(a, v, rec); r.status != 400 || r.body["error"] != "bad_request" {
+		if r := s.postRecord(a, v, withRequest(rec)); r.status != 400 || r.body["error"] != "bad_request" {
 			t.Fatalf("%s: %d %s", name, r.status, r.raw)
 		}
 	}
@@ -470,8 +470,7 @@ func TestCommitNextBinding(t *testing.T) {
 	if r := s.postRecord(a, v, bad); r.status != 400 {
 		t.Fatalf("embedded request names another hash: %d %s", r.status, r.raw)
 	}
-	good := commitNextRecord(v, 4, b.userID, "editor", bb, bs, nb)
-	good["request"] = map[string]any{"record": keyChangeRecord(v, b.userID, "commit-next", regKeys{next: nb}), "signature": b64(64)}
+	good := withRequest(commitNextRecord(v, 4, b.userID, "editor", bb, bs, nb))
 	if r := s.postRecord(a, v, good); r.status != 204 {
 		t.Fatalf("commit-next: %d %s", r.status, r.raw)
 	}
@@ -540,7 +539,7 @@ func TestCommitNextOnce(t *testing.T) {
 	if r := s.postKeyChange(c, v, keyChangeBody(v, c.userID, "commit-next", regKeys{next: nc})); r.status != 400 {
 		t.Fatalf("request after an add with a commitment: %d %s", r.status, r.raw)
 	}
-	if r := s.postRecord(a, v, commitNextRecord(v, 5, c.userID, "reader", cb, cs, nc)); r.status != 400 {
+	if r := s.postRecord(a, v, withRequest(commitNextRecord(v, 5, c.userID, "reader", cb, cs, nc))); r.status != 400 {
 		t.Fatalf("commit-next after an add with a commitment: %d %s", r.status, r.raw)
 	}
 
@@ -550,7 +549,7 @@ func TestCommitNextOnce(t *testing.T) {
 	if r := s.postKeyChange(b, v, keyChangeBody(v, b.userID, "commit-next", regKeys{next: nb})); r.status != 204 {
 		t.Fatalf("first request: %d %s", r.status, r.raw)
 	}
-	if r := s.postRecord(a, v, commitNextRecord(v, 6, b.userID, "reader", bb, bs, nb)); r.status != 204 {
+	if r := s.postRecord(a, v, withRequest(commitNextRecord(v, 6, b.userID, "reader", bb, bs, nb))); r.status != 204 {
 		t.Fatalf("first commit-next: %d %s", r.status, r.raw)
 	}
 	// a later role record without the field does not clear the commitment
@@ -558,7 +557,7 @@ func TestCommitNextOnce(t *testing.T) {
 	if r := s.postKeyChange(b, v, keyChangeBody(v, b.userID, "commit-next", regKeys{next: nb})); r.status != 400 {
 		t.Fatalf("second request: %d %s", r.status, r.raw)
 	}
-	if r := s.postRecord(a, v, commitNextRecord(v, 8, b.userID, "editor", bb, bs, nb)); r.status != 400 {
+	if r := s.postRecord(a, v, withRequest(commitNextRecord(v, 8, b.userID, "editor", bb, bs, nb))); r.status != 400 {
 		t.Fatalf("second commit-next: %d %s", r.status, r.raw)
 	}
 
@@ -567,7 +566,58 @@ func TestCommitNextOnce(t *testing.T) {
 	if r := s.postRecord(a, v, rekeyRecord(v, 8, d.userID, "reader", nd)); r.status != 204 {
 		t.Fatalf("rekey d: %d %s", r.status, r.raw)
 	}
-	if r := s.postRecord(a, v, commitNextRecord(v, 9, d.userID, "reader", nd.box, nd.sign, nd.next)); r.status != 400 {
+	if r := s.postRecord(a, v, withRequest(commitNextRecord(v, 9, d.userID, "reader", nd.box, nd.sign, nd.next))); r.status != 400 {
 		t.Fatalf("commit-next after a rekey: %d %s", r.status, r.raw)
+	}
+}
+
+func TestCommitNextForMemberNeedsRequest(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	b := s.signup("b@example.com")
+	v := s.createVault(a)
+	w := s.createVault(a)
+	s.addMember(a, v, 2, b, "editor")
+	nb := s.commitNextKey(b)
+	box, sign := keysOf(b.userID)
+	record := func() map[string]any { return commitNextRecord(v, 3, b.userID, "editor", box, sign, nb) }
+	if r := s.postRecord(a, v, record()); r.status != 400 || r.body["error"] != "bad_request" {
+		t.Fatalf("no request: %d %s", r.status, r.raw)
+	}
+	req := func(m map[string]any) map[string]any {
+		return m["request"].(map[string]any)["record"].(map[string]any)
+	}
+	for name, mut := range map[string]func(map[string]any){
+		"kind":           func(m map[string]any) { req(m)["kind"] = "rekey" },
+		"vault":          func(m map[string]any) { req(m)["vaultId"] = w },
+		"user":           func(m map[string]any) { req(m)["userId"] = a.userID },
+		"old sign key":   func(m map[string]any) { req(m)["oldSignPublic"] = b64(32) },
+		"next sign hash": func(m map[string]any) { req(m)["nextSignHash"] = b64(32) },
+		"signature":      func(m map[string]any) { m["request"].(map[string]any)["signature"] = b64(32) },
+	} {
+		rec := withRequest(record())
+		mut(rec)
+		if r := s.postRecord(a, v, rec); r.status != 400 || r.body["error"] != "bad_request" {
+			t.Fatalf("%s: %d %s", name, r.status, r.raw)
+		}
+	}
+	if r := s.postRecord(a, v, withRequest(record())); r.status != 204 {
+		t.Fatalf("matching request: %d %s", r.status, r.raw)
+	}
+}
+
+func TestOwnCommitNextWithoutRequest(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	v := s.createVault(a)
+	na := s.commitNextKey(a)
+	box, sign := s.latestKeys(a, v, a.userID)
+	bad := withRequest(commitNextRecord(v, 2, a.userID, "owner", box, sign, na))
+	bad["request"].(map[string]any)["record"].(map[string]any)["oldSignPublic"] = b64(32)
+	if r := s.postRecord(a, v, bad); r.status != 400 {
+		t.Fatalf("own request naming another key: %d %s", r.status, r.raw)
+	}
+	if r := s.postRecord(a, v, commitNextRecord(v, 2, a.userID, "owner", box, sign, na)); r.status != 204 {
+		t.Fatalf("own commit-next: %d %s", r.status, r.raw)
 	}
 }

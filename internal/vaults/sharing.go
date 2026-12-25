@@ -207,8 +207,18 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 			if err := uncommitted(tx, vaultID, m.UserID); err != nil {
 				return err
 			}
-			if reg.next == "" || m.NextSignHash != reg.next ||
-				m.Request != nil && !validKeyChange(m.Request.Record, m.Request.Signature, vaultID, m.UserID, "commit-next", reg) {
+			if reg.next == "" || m.NextSignHash != reg.next {
+				return ErrBadRequest
+			}
+			// Only the owner commits for itself without a request, so it
+			// cannot plant a commitment for someone else.
+			if m.Request == nil {
+				if m.UserID != userID {
+					return ErrBadRequest
+				}
+			} else if !validKeyChange(m.Request.Record, m.Request.Signature, vaultID, m.UserID, "commit-next", reg) ||
+				oldSignKey(m.Request.Record) != m.SignPublic {
+				// sameKeys made m.SignPublic the member's latest chain key.
 				return ErrBadRequest
 			}
 		}
@@ -224,6 +234,17 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 		return err
 	}
 	return tx.Commit()
+}
+
+// oldSignKey is the sign key a key-change request says it is made for.
+func oldSignKey(record json.RawMessage) string {
+	var r struct {
+		OldSignPublic string `json:"oldSignPublic"`
+	}
+	if json.Unmarshal(record, &r) != nil {
+		return ""
+	}
+	return r.OldSignPublic
 }
 
 // sameKeys requires the record's keys to equal those in the user's latest
