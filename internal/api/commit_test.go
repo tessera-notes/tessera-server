@@ -107,6 +107,29 @@ func TestCommitUnknownEpoch(t *testing.T) {
 	}
 }
 
+// After a rotation, a device still on the old key must not keep writing
+// under the epoch a removed member holds.
+func TestCommitUnderOlderEpochIsStaleEpoch(t *testing.T) {
+	s, a, v := setupVault(t)
+	env := map[string]any{"userId": a.userID, "sealed": b64(80)}
+	if r := s.do("POST", "/vaults/"+v+"/epochs", a.token, epochBody(v, 2, env)); r.status != 204 {
+		t.Fatalf("epoch 2: %d %s", r.status, r.raw)
+	}
+	res := s.commit(a, v, change(b64(16), 0, s.blob(a, v)))
+	if res[0]["ok"] != false || res[0]["error"] != "stale_epoch" {
+		t.Fatalf("commit at epoch 1 after rotation: %v", res)
+	}
+	r := s.do("GET", "/vaults/"+v+"/changes?since=0", a.token, nil)
+	if r.body["headSeq"].(float64) != 0 {
+		t.Fatalf("stale epoch commit appended: %s", r.raw)
+	}
+	c := change(b64(16), 0, s.blob(a, v))
+	c["epoch"] = 2
+	if res := s.commit(a, v, c); res[0]["ok"] != true {
+		t.Fatalf("commit at the newest epoch: %v", res)
+	}
+}
+
 func TestBatchCommitIsPerItem(t *testing.T) {
 	s, a, v := setupVault(t)
 	f := b64(16)

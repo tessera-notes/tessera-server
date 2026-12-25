@@ -116,6 +116,16 @@ func (s *Service) commitOne(ctx context.Context, vaultID, userID, deviceID strin
 		res.Error = "bad_epoch"
 		return res, 0, nil
 	}
+	// After a rotation, writes under an older key would stay readable to
+	// whoever was removed; the writer must reload its keys first.
+	var newest int64
+	if err := tx.QueryRow(`SELECT MAX(epoch) FROM epochs WHERE vault_id = ?`, vaultID).Scan(&newest); err != nil {
+		return res, 0, err
+	}
+	if c.Epoch < newest {
+		res.Error = "stale_epoch"
+		return res, 0, nil
+	}
 	var seq int64
 	if err := tx.QueryRow(`UPDATE vaults SET head_seq = head_seq + 1 WHERE id = ? RETURNING head_seq`, vaultID).Scan(&seq); err != nil {
 		return res, 0, err
