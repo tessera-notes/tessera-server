@@ -472,3 +472,28 @@ func TestPasswordChangeRewrapsNextAndPrevious(t *testing.T) {
 		t.Fatalf("secrets: %s", r.raw)
 	}
 }
+
+func TestPasswordChangeRateLimited(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	change := func(authKey string, newKdfSalt string) resp {
+		return s.do("POST", "/auth/password", a.token, map[string]any{"authKey": authKey, "newKdfSalt": newKdfSalt, "newAuthKey": b64(32), "newEncPrivateMaster": b64(136)})
+	}
+	// Only wrong keys count: these are refused for another reason.
+	for i := 0; i < 10; i++ {
+		if r := change(a.authKey, ""); r.status != 400 {
+			t.Fatalf("malformed %d: %d %s", i, r.status, r.raw)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if r := change(b64(32), b64(16)); r.status != 401 || r.body["error"] != "bad_credentials" {
+			t.Fatalf("attempt %d: %d %s", i, r.status, r.raw)
+		}
+	}
+	if r := change(a.authKey, b64(16)); r.status != 429 || r.body["error"] != "rate_limited" {
+		t.Fatalf("11th attempt: %d %s", r.status, r.raw)
+	}
+	if r := s.login(a, "x"); r.status != 429 {
+		t.Fatalf("login shares the budget: %d", r.status)
+	}
+}

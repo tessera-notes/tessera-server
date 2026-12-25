@@ -391,13 +391,9 @@ func (s *Service) ChangePassword(ctx context.Context, sess Session, in PasswordI
 	if !decodeLen(in.NewKdfSalt, 16) || !decodeLen(in.NewAuthKey, 32) || !decodeLen(in.NewEncPrivateMaster, 0) {
 		return ValidationError{"password"}
 	}
-	var hash string
-	if err := s.st.DB.QueryRow(`SELECT auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&hash); err != nil {
+	hash, err := s.checkPassword(sess, in.AuthKey)
+	if err != nil {
 		return err
-	}
-	current, _ := base64.RawURLEncoding.DecodeString(in.AuthKey)
-	if !secret.Verify(current, hash) {
-		return ErrBadCredentials
 	}
 	newKey, _ := base64.RawURLEncoding.DecodeString(in.NewAuthKey)
 	newHash := secret.Hash(newKey)
