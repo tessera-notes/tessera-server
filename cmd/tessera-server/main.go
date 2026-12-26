@@ -15,6 +15,7 @@ import (
 	"github.com/tessera-notes/tessera-server/internal/api"
 	"github.com/tessera-notes/tessera-server/internal/blobs"
 	"github.com/tessera-notes/tessera-server/internal/config"
+	"github.com/tessera-notes/tessera-server/internal/housekeeping"
 	"github.com/tessera-notes/tessera-server/internal/store"
 	"github.com/tessera-notes/tessera-server/internal/version"
 )
@@ -47,9 +48,10 @@ func run(log *slog.Logger) error {
 	if err := st.EnsureSetupCode(log); err != nil {
 		return err
 	}
+	disk := blobs.NewDisk(filepath.Join(cfg.DataDir, "blobs"))
 	srv := &http.Server{
 		Addr:    cfg.Addr,
-		Handler: api.New(cfg, st, blobs.NewDisk(filepath.Join(cfg.DataDir, "blobs"))),
+		Handler: api.New(cfg, st, disk),
 		// Blob transfers and the WebSocket replace the read and write
 		// limits with their own.
 		ReadHeaderTimeout: 10 * time.Second,
@@ -59,6 +61,15 @@ func run(log *slog.Logger) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// Housekeeping runs now and daily; the database stays open until it
+	// has stopped.
+	hk, stopHK := context.WithCancel(ctx)
+	hkDone := make(chan struct{})
+	go func() {
+		defer close(hkDone)
+		housekeeping.Loop(hk, st, disk, cfg.Retention(), 24*time.Hour, log)
+	}()
+	defer func() { stopHK(); <-hkDone }()
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	log.Info("tessera-server listening", "addr", cfg.Addr, "version", version.Version)

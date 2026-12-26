@@ -256,7 +256,7 @@ func (s *Service) AcceptInvite(ctx context.Context, userID, id string, in Accept
 			return "", 0, err
 		}
 	}
-	if _, err := tx.Exec(`UPDATE invites SET status = 'accepted', accepted_user = ?, accepted_box = ?, accepted_sign = ?, accepted_next = ?, accepted_sig = ?, accepted_mac = ? WHERE id = ?`, userID, in.BoxPublic, in.SignPublic, in.NextSignHash, in.AcceptanceSignature, in.MAC, id); err != nil {
+	if _, err := tx.Exec(`UPDATE invites SET status = 'accepted', accepted_user = ?, accepted_box = ?, accepted_sign = ?, accepted_next = ?, accepted_sig = ?, accepted_mac = ?, accepted_at = ? WHERE id = ?`, userID, in.BoxPublic, in.SignPublic, in.NextSignHash, in.AcceptanceSignature, in.MAC, store.Now(), id); err != nil {
 		return "", 0, err
 	}
 	if err := tx.QueryRow(`SELECT head_seq FROM vaults WHERE id = ?`, vaultID).Scan(&head); err != nil {

@@ -72,6 +72,8 @@ func TestAdminEndpointsNeedAdmin(t *testing.T) {
 		{"POST", "/admin/signup-codes"},
 		{"GET", "/admin/signup-codes"},
 		{"DELETE", "/admin/signup-codes/" + b64(16)},
+		{"POST", "/admin/housekeeping"},
+		{"GET", "/admin/stats"},
 	}
 	check := func(who account, wantForbidden bool) {
 		t.Helper()

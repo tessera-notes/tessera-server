@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"time"
 
 	"github.com/tessera-notes/tessera-server/internal/blobs"
 	"github.com/tessera-notes/tessera-server/internal/ids"
@@ -49,14 +50,18 @@ type Service struct {
 	maxBlob int64
 	// defaultQuotaMB is the quota of owners without their own.
 	defaultQuotaMB func() (int64, error)
+	// retention is how long replaced versions are kept; the deleted-files
+	// list shows only tombstones younger than it.
+	retention time.Duration
 	// betweenKeyReads, when set by a test, runs in the middle of Keys.
 	betweenKeyReads func()
 }
 
-// New creates the service; maxBlob is the per-file limit in bytes and
-// defaultQuotaMB gives the default storage quota, 0 meaning unlimited.
-func New(st *store.Store, b blobs.Store, maxBlob int64, defaultQuotaMB func() (int64, error)) *Service {
-	return &Service{st: st, blobs: b, maxBlob: maxBlob, defaultQuotaMB: defaultQuotaMB}
+// New creates the service; maxBlob is the per-file limit in bytes,
+// defaultQuotaMB gives the default storage quota, 0 meaning unlimited, and
+// retention is how long housekeeping keeps replaced versions.
+func New(st *store.Store, b blobs.Store, maxBlob int64, defaultQuotaMB func() (int64, error), retention time.Duration) *Service {
+	return &Service{st: st, blobs: b, maxBlob: maxBlob, defaultQuotaMB: defaultQuotaMB, retention: retention}
 }
 
 func isB64(s string, n int) bool {

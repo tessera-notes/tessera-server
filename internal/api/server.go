@@ -26,6 +26,7 @@ type Server struct {
 	admin  *admin.Service
 	vaults *vaults.Service
 	hub    *ws.Hub
+	blobs  blobs.Store
 	log    *slog.Logger
 	// wsAuthTimeout is how long a WebSocket may take to log in.
 	wsAuthTimeout time.Duration
@@ -37,10 +38,10 @@ func New(cfg config.Config, st *store.Store, b blobs.Store) http.Handler {
 }
 
 func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
-	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), log: slog.Default(), wsAuthTimeout: 10 * time.Second}
+	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), blobs: b, log: slog.Default(), wsAuthTimeout: 10 * time.Second}
 	s.admin = admin.New(st, admin.Env{SignupMode: cfg.SignupMode, DefaultQuotaMB: cfg.DefaultQuotaMB})
 	s.auth = auth.New(st, s.admin.SignupMode)
-	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20, s.admin.DefaultQuotaMB)
+	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20, s.admin.DefaultQuotaMB, cfg.Retention())
 	s.hub = ws.NewHub()
 	s.routeAuth()
 	s.routeVaults()

@@ -237,13 +237,19 @@ type DeletedFile struct {
 	Seq     int64  `json:"seq"`
 }
 
-// Deleted lists the files whose current version is a deletion, with the seq
-// of the deleting change, ordered by seq.
+// Deleted lists the files whose current version is a deletion younger than
+// the retention period, with the seq of the deleting change, ordered by seq.
+// Older tombstones stay in the change log, but housekeeping may have pruned
+// what they replaced, so they are not offered for restoring.
 func (s *Service) Deleted(vaultID, userID string) ([]DeletedFile, error) {
 	if _, err := s.Role(vaultID, userID); err != nil {
 		return nil, err
 	}
-	rows, err := s.st.DB.Query(`SELECT f.file_id, f.version, c.seq FROM files f JOIN changes c ON c.vault_id = f.vault_id AND c.file_id = f.file_id AND c.version = f.version WHERE f.vault_id = ? AND c.deleted = 1 ORDER BY c.seq`, vaultID)
+	var since int64
+	if s.retention > 0 {
+		since = store.Now() - s.retention.Milliseconds()
+	}
+	rows, err := s.st.DB.Query(`SELECT f.file_id, f.version, c.seq FROM files f JOIN changes c ON c.vault_id = f.vault_id AND c.file_id = f.file_id AND c.version = f.version WHERE f.vault_id = ? AND c.deleted = 1 AND c.time >= ? ORDER BY c.seq`, vaultID, since)
 	if err != nil {
 		return nil, err
 	}

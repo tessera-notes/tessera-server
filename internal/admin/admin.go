@@ -36,6 +36,8 @@ var (
 const (
 	KeySignupMode     = "signup_mode"
 	KeyDefaultQuotaMB = "default_quota_mb"
+	// KeyHousekeepingLast holds the latest housekeeping report as JSON.
+	KeyHousekeepingLast = "housekeeping_last"
 )
 
 // Sign-up code lifetimes, in days.
@@ -425,4 +427,33 @@ func (s *Service) DeleteSignupCode(id string) error {
 		err = ErrNotFound
 	}
 	return err
+}
+
+// Stats are the server's totals for the admin section.
+type Stats struct {
+	Users       int   `json:"users"`
+	Vaults      int   `json:"vaults"`
+	StoredBytes int64 `json:"storedBytes"`
+	Blobs       int   `json:"blobs"`
+	// LastHousekeeping is the latest housekeeping report, null before the
+	// first run.
+	LastHousekeeping json.RawMessage `json:"lastHousekeeping"`
+}
+
+// Stats counts accounts, vaults and blobs, and reads the latest
+// housekeeping report.
+func (s *Service) Stats() (Stats, error) {
+	var out Stats
+	if err := s.st.DB.QueryRow(`SELECT (SELECT COUNT(*) FROM users), (SELECT COUNT(*) FROM vaults), (SELECT COALESCE(SUM(size), 0) FROM blobs), (SELECT COUNT(*) FROM blobs)`).
+		Scan(&out.Users, &out.Vaults, &out.StoredBytes, &out.Blobs); err != nil {
+		return Stats{}, err
+	}
+	last, err := s.st.Setting(KeyHousekeepingLast)
+	if err != nil {
+		return Stats{}, err
+	}
+	if last != "" && json.Valid([]byte(last)) {
+		out.LastHousekeeping = json.RawMessage(last)
+	}
+	return out, nil
 }

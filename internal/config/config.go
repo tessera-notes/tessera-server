@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Config holds every server setting.
@@ -28,6 +29,9 @@ type Config struct {
 // MaxQuotaMB is the largest quota that can be set, a petabyte, so that a
 // quota in bytes never overflows.
 const MaxQuotaMB = 1 << 30
+
+// Retention is how long housekeeping keeps replaced versions.
+func (c Config) Retention() time.Duration { return time.Duration(c.RetentionDays) * 24 * time.Hour }
 
 // Defaults returns the configuration used when no variable is set.
 func Defaults() Config {

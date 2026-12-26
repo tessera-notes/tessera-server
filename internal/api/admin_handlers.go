@@ -2,8 +2,10 @@ package api
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/tessera-notes/tessera-server/internal/admin"
+	"github.com/tessera-notes/tessera-server/internal/housekeeping"
 )
 
 func (s *Server) routeAdmin() {
@@ -75,6 +77,22 @@ func (s *Server) routeAdmin() {
 			return
 		}
 		writeJSON(w, http.StatusOK, codes)
+	}))
+	s.mux.HandleFunc("POST /api/v1/admin/housekeeping", s.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		rep, err := housekeeping.Run(r.Context(), s.store, s.blobs, time.Now(), s.cfg.Retention())
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, rep)
+	}))
+	s.mux.HandleFunc("GET /api/v1/admin/stats", s.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		st, err := s.admin.Stats()
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
 	}))
 	s.mux.HandleFunc("DELETE /api/v1/admin/signup-codes/{id}", s.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
 		if err := s.admin.DeleteSignupCode(r.PathValue("id")); err != nil {
