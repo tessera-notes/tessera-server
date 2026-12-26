@@ -516,6 +516,34 @@ func TestRoleAfterRekey(t *testing.T) {
 	}
 }
 
+// Review focus: remove and transfer after a rekey must name the member's
+// new keys too, never the old ones a lost device holds.
+func TestRemoveAndTransferAfterRekeyRefuseOldKeys(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	b := s.signup("b@example.com")
+	v := s.createVault(a)
+	s.addMember(a, v, 2, b, "editor")
+	nb := s.replaceKeys(&b)
+	if r := s.postRecord(a, v, rekeyRecord(v, 3, b.userID, "editor", nb)); r.status != 204 {
+		t.Fatalf("rekey: %d %s", r.status, r.raw)
+	}
+	if r := s.appendMembership(a, v, 4, "transfer", b.userID, "owner"); r.status != 400 {
+		t.Fatalf("transfer naming the old keys: %d %s", r.status, r.raw)
+	}
+	if r := s.appendMembership(a, v, 4, "remove", b.userID, "editor"); r.status != 400 {
+		t.Fatalf("remove naming the old keys: %d %s", r.status, r.raw)
+	}
+	if role, status := s.memberRow(v, b.userID); role != "editor" || status != "active" {
+		t.Fatalf("member after the refusals: %s %s", role, status)
+	}
+	rm := memRecord(v, 4, "remove", b.userID, "editor")
+	rm["boxPublic"], rm["signPublic"] = nb.box, nb.sign
+	if r := s.postRecord(a, v, rm); r.status != 204 {
+		t.Fatalf("remove naming the new keys: %d %s", r.status, r.raw)
+	}
+}
+
 // A member's commitment is set once, by create, add or commit-next, and
 // replaced only by a rekey.
 func TestCommitNextOnce(t *testing.T) {
