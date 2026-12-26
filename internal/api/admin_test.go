@@ -454,3 +454,33 @@ func TestDisabledAccountSessionRefused(t *testing.T) {
 		t.Fatalf("disabled account's session: %d %s", r.status, r.raw)
 	}
 }
+
+func TestVaultInviteAdmitsOneSignup(t *testing.T) {
+	s := newTestServer(t, func(c *config.Config) { c.SignupMode = "invite" })
+	a := s.signup("admin@example.com")
+	v := s.createVault(a)
+	inv := s.mustInvite(a, v, "editor")
+	r, b := s.signupWith("b@example.com", map[string]any{"inviteId": inv})
+	if r.status != 200 {
+		t.Fatalf("first sign-up: %d %s", r.status, r.raw)
+	}
+	if r, _ := s.signupWith("c@example.com", map[string]any{"inviteId": inv}); r.status != 403 || r.body["error"] != "bad_signup_code" {
+		t.Fatalf("second sign-up with the same invite: %d %s", r.status, r.raw)
+	}
+	var admitted string
+	if err := s.store.DB.QueryRow(`SELECT signup_user FROM invites WHERE id = ?`, inv).Scan(&admitted); err != nil || admitted != b.userID {
+		t.Fatalf("admitted account: %q %v", admitted, err)
+	}
+	// The invite still lets the new account join the vault.
+	if r := s.acceptInvite(b, inv); r.status != 204 {
+		t.Fatalf("accept: %d %s", r.status, r.raw)
+	}
+	// A failed sign-up does not use the invite up.
+	other := s.mustInvite(a, v, "reader")
+	if r, _ := s.signupWith("admin@example.com", map[string]any{"inviteId": other}); r.status != 409 || r.body["error"] != "email_taken" {
+		t.Fatalf("taken email: %d %s", r.status, r.raw)
+	}
+	if r, _ := s.signupWith("d@example.com", map[string]any{"inviteId": other}); r.status != 200 {
+		t.Fatalf("after a failed sign-up: %d %s", r.status, r.raw)
+	}
+}

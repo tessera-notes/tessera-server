@@ -75,7 +75,8 @@ type SignupInput struct {
 	EncNextKeyRecovery string `json:"encNextKeyRecovery"`
 	SetupCode          string `json:"setupCode"`
 	// In invite-only mode a sign-up needs a sign-up code or the id of an
-	// open vault invite, which it does not consume.
+	// open vault invite. An invite admits one sign-up and stays open for
+	// joining the vault.
 	SignupCode string `json:"signupCode"`
 	InviteID   string `json:"inviteId"`
 	Device     Device `json:"device"`
@@ -255,14 +256,19 @@ func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Sess
 	return sess, first, tx.Commit()
 }
 
-// admit lets an invite-only sign-up through with an open, unexpired invite
-// to a vault of an enabled owner, or else by spending an unused, unexpired
-// sign-up code on userID.
+// admit lets an invite-only sign-up through by recording userID on an open,
+// unexpired invite to a vault of an enabled owner that has admitted nobody
+// yet (the invite stays open for joining the vault), or else by spending an
+// unused, unexpired sign-up code on userID.
 func admit(tx *sql.Tx, in SignupInput, userID string, now int64) error {
 	if ids.Valid(in.InviteID) {
-		var n int
-		if err := tx.QueryRow(`SELECT COUNT(*) FROM invites i JOIN vaults v ON v.id = i.vault_id JOIN users u ON u.id = v.owner_id
-			WHERE i.id = ? AND i.status = 'open' AND i.expires_at > ? AND u.disabled = 0`, in.InviteID, now).Scan(&n); err != nil {
+		res, err := tx.Exec(`UPDATE invites SET signup_user = ? WHERE id = ? AND status = 'open' AND expires_at > ? AND signup_user IS NULL
+			AND EXISTS (SELECT 1 FROM vaults v JOIN users u ON u.id = v.owner_id WHERE v.id = invites.vault_id AND u.disabled = 0)`, userID, in.InviteID, now)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
 			return err
 		}
 		if n > 0 {
