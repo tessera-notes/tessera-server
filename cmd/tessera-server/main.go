@@ -4,7 +4,9 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -26,13 +28,16 @@ func main() {
 		os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
 	}
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
-	if err := run(log); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, log); err != nil {
 		log.Error("server stopped", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run(log *slog.Logger) error {
+// run serves until ctx ends.
+func run(ctx context.Context, log *slog.Logger) error {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -40,6 +45,15 @@ func run(log *slog.Logger) error {
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return err
 	}
+	// Released last, after the database is closed.
+	release, err := lockFile(filepath.Join(cfg.DataDir, serverLock))
+	if errors.Is(err, errLocked) {
+		return fmt.Errorf("another server is running on %s, or a restore is in progress", cfg.DataDir)
+	}
+	if err != nil {
+		return err
+	}
+	defer release()
 	st, err := store.Open(filepath.Join(cfg.DataDir, "tessera.db"))
 	if err != nil {
 		return err
@@ -49,9 +63,9 @@ func run(log *slog.Logger) error {
 		return err
 	}
 	disk := blobs.NewDisk(filepath.Join(cfg.DataDir, "blobs"))
+	public, metricsHandler := api.NewWithMetrics(cfg, st, disk)
 	srv := &http.Server{
-		Addr:    cfg.Addr,
-		Handler: api.New(cfg, st, disk),
+		Handler: public,
 		// Blob transfers and the WebSocket replace the read and write
 		// limits with their own.
 		ReadHeaderTimeout: 10 * time.Second,
@@ -59,8 +73,23 @@ func run(log *slog.Logger) error {
 		WriteTimeout:      120 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	// The public port is bound first, so the metrics can never take it.
+	ln, err := net.Listen("tcp", cfg.Addr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+	errc := make(chan error, 2)
+	if metricsHandler != nil {
+		mln, err := net.Listen("tcp", cfg.Metrics)
+		if err != nil {
+			return fmt.Errorf("metrics listener: %w", err)
+		}
+		msrv := &http.Server{Handler: metricsHandler, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second}
+		defer msrv.Close()
+		go func() { errc <- msrv.Serve(mln) }()
+		log.Info("metrics listening", "addr", mln.Addr().String())
+	}
 	// Housekeeping runs now and daily; the database stays open until it
 	// has stopped.
 	hk, stopHK := context.WithCancel(ctx)
@@ -70,9 +99,8 @@ func run(log *slog.Logger) error {
 		housekeeping.Loop(hk, st, disk, cfg.Retention(), 24*time.Hour, log)
 	}()
 	defer func() { stopHK(); <-hkDone }()
-	errc := make(chan error, 1)
-	go func() { errc <- srv.ListenAndServe() }()
-	log.Info("tessera-server listening", "addr", cfg.Addr, "version", version.Version)
+	go func() { errc <- srv.Serve(ln) }()
+	log.Info("tessera-server listening", "addr", ln.Addr().String(), "version", version.Version)
 	select {
 	case err := <-errc:
 		if !errors.Is(err, http.ErrServerClosed) {

@@ -11,6 +11,8 @@ import (
 	"github.com/tessera-notes/tessera-server/internal/auth"
 	"github.com/tessera-notes/tessera-server/internal/blobs"
 	"github.com/tessera-notes/tessera-server/internal/config"
+	"github.com/tessera-notes/tessera-server/internal/housekeeping"
+	"github.com/tessera-notes/tessera-server/internal/metrics"
 	"github.com/tessera-notes/tessera-server/internal/store"
 	"github.com/tessera-notes/tessera-server/internal/vaults"
 	"github.com/tessera-notes/tessera-server/internal/version"
@@ -34,7 +36,40 @@ type Server struct {
 
 // New builds the HTTP handler.
 func New(cfg config.Config, st *store.Store, b blobs.Store) http.Handler {
-	return newServer(cfg, st, b).handler()
+	h, _ := NewWithMetrics(cfg, st, b)
+	return h
+}
+
+// NewWithMetrics builds the HTTP handler and, when cfg.Metrics is set, the
+// handler of the metrics listener; otherwise that one is nil. The metrics
+// are never part of the public handler.
+func NewWithMetrics(cfg config.Config, st *store.Store, b blobs.Store) (public, metricsHandler http.Handler) {
+	s := newServer(cfg, st, b)
+	if cfg.Metrics == "" {
+		return s.handler(), nil
+	}
+	m := metrics.New()
+	mux := http.NewServeMux()
+	mux.Handle("GET /metrics", m.Handler(s.gauges))
+	return m.Middleware(s.handler()), mux
+}
+
+// gauges reads the current values the metrics report.
+func (s *Server) gauges() (metrics.Gauges, error) {
+	g := metrics.Gauges{Connections: s.hub.Count()}
+	stats, err := s.admin.Stats()
+	if err != nil {
+		return g, err
+	}
+	g.StoredBytes = stats.StoredBytes
+	last, err := housekeeping.Last(s.store)
+	if err != nil {
+		return g, err
+	}
+	if last != nil {
+		g.LastHousekeeping = time.UnixMilli(last.At)
+	}
+	return g, nil
 }
 
 func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {

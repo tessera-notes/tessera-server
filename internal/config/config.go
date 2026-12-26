@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"strconv"
@@ -24,6 +25,9 @@ type Config struct {
 	// TrustedProxies are the reverse proxies whose X-Forwarded-For header
 	// is believed.
 	TrustedProxies []netip.Prefix
+	// Metrics is the address of a second listener that serves /metrics;
+	// empty means off.
+	Metrics string
 }
 
 // MaxQuotaMB is the largest quota that can be set, a petabyte, so that a
@@ -48,6 +52,12 @@ func Load() (Config, error) {
 		c.DataDir = v
 	}
 	c.PublicURL = os.Getenv("TESSERA_PUBLIC_URL")
+	if v := os.Getenv("TESSERA_METRICS"); v != "" {
+		if _, _, err := net.SplitHostPort(v); err != nil {
+			return c, fmt.Errorf("TESSERA_METRICS must be a listen address such as 127.0.0.1:9090, not %q", v)
+		}
+		c.Metrics = v
+	}
 	if v := os.Getenv("TESSERA_SIGNUP_MODE"); v != "" {
 		if v != "open" && v != "invite" && v != "closed" {
 			return c, fmt.Errorf("TESSERA_SIGNUP_MODE must be open, invite or closed, not %q", v)

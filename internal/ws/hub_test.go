@@ -73,3 +73,17 @@ func TestHubDropUser(t *testing.T) {
 	}
 	h.DropUser("a")
 }
+
+func TestCountSubscribers(t *testing.T) {
+	h := NewHub()
+	a := h.Subscribe("a", nil)
+	h.Subscribe("b", nil)
+	if h.Count() != 2 {
+		t.Fatalf("count: %d", h.Count())
+	}
+	h.Unsubscribe(a)
+	h.DropUser("b")
+	if h.Count() != 0 {
+		t.Fatalf("count after leaving: %d", h.Count())
+	}
+}

@@ -69,6 +69,13 @@ func (h *Hub) Unsubscribe(s *Sub) {
 	h.mu.Unlock()
 }
 
+// Count returns the number of subscribed connections.
+func (h *Hub) Count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs)
+}
+
 // DropUser removes every subscription of the user and closes their Dropped
 // channels.
 func (h *Hub) DropUser(userID string) {

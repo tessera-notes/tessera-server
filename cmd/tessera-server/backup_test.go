@@ -1,0 +1,452 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/tessera-notes/tessera-server/internal/config"
+	"github.com/tessera-notes/tessera-server/internal/store"
+)
+
+// logBuf collects the running server's log lines.
+type logBuf struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *logBuf) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+// addr returns the address logged with msg, or "".
+func (l *logBuf) addr(msg string) string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range strings.Split(l.buf.String(), "\n") {
+		var e struct{ Msg, Addr string }
+		if json.Unmarshal([]byte(line), &e) == nil && e.Msg == msg {
+			return e.Addr
+		}
+	}
+	return ""
+}
+
+// startServer serves dir on a free port until stop is called.
+func startServer(t *testing.T, dir string) (url, metricsURL string, stop func()) {
+	t.Helper()
+	t.Setenv("TESSERA_DATA_DIR", dir)
+	t.Setenv("TESSERA_ADDR", "127.0.0.1:0")
+	logs := &logBuf{}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- run(ctx, slog.New(slog.NewJSONHandler(logs, nil))) }()
+	var once sync.Once
+	stop = func() {
+		once.Do(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	for i := 0; i < 500; i++ {
+		if a := logs.addr("tessera-server listening"); a != "" {
+			if m := logs.addr("metrics listening"); m != "" {
+				metricsURL = "http://" + m
+			}
+			return "http://" + a, metricsURL, stop
+		}
+		select {
+		case err := <-done:
+			t.Fatal("server stopped: ", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	t.Fatal("server did not start")
+	return
+}
+
+func cli(args ...string) (int, string) {
+	var out bytes.Buffer
+	code := runCLI(args, &out, &out)
+	return code, out.String()
+}
+
+func openStore(t *testing.T, path string) *store.Store {
+	t.Helper()
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return st
+}
+
+func exec(t *testing.T, st *store.Store, query string, args ...any) {
+	t.Helper()
+	if _, err := st.DB.Exec(query, args...); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func count(t *testing.T, st *store.Store, query string) int {
+	t.Helper()
+	var n int
+	if err := st.DB.QueryRow(query).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func addUser(t *testing.T, st *store.Store, id string) {
+	t.Helper()
+	exec(t, st, `INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, created)
+		VALUES (?, ?, '', '', '', '', '', '', '', '', 1)`, id, id+"@example.com")
+}
+
+// copyFile copies a file, so a check does not change the original.
+func copyFile(t *testing.T, from, to string) {
+	t.Helper()
+	b, err := os.ReadFile(from)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(to, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const pauseKey = "blob_deletes_paused_until"
+
+func TestBackupConsistentWhileServing(t *testing.T) {
+	dir := t.TempDir()
+	startServer(t, dir)
+	live := openStore(t, filepath.Join(dir, "tessera.db"))
+	// Enough data that the copy takes a while.
+	exec(t, live, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 4000)
+		INSERT INTO settings (key, value) SELECT 'fill' || i, hex(randomblob(4096)) FROM n`)
+
+	// Each transaction writes a pair, which a consistent copy holds whole.
+	var writes atomic.Int64
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; ; i++ {
+			select {
+			case <-quit:
+				return
+			default:
+			}
+			tx, err := live.DB.Begin()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			for _, side := range []string{"a", "b"} {
+				if _, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, 'x')`, fmt.Sprintf("pair-%s-%d", side, i)); err != nil {
+					t.Error(err)
+				}
+			}
+			if err := tx.Commit(); err != nil {
+				t.Error(err)
+				return
+			}
+			writes.Add(1)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	for writes.Load() < 5 {
+		time.Sleep(time.Millisecond)
+	}
+	dest := filepath.Join(t.TempDir(), "with space #1?.db")
+	before := writes.Load()
+	started := time.Now().Unix()
+	code, out := cli("backup", dest)
+	during := writes.Load() - before
+	close(quit)
+	<-done
+	if code != 0 {
+		t.Fatalf("backup: %d %s", code, out)
+	}
+	if during == 0 {
+		t.Fatal("nothing was written during the backup")
+	}
+	if fi, err := os.Stat(dest); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("the copy holds secrets: %v %v", fi.Mode(), err)
+	}
+	if entries, _ := os.ReadDir(filepath.Dir(dest)); len(entries) != 1 {
+		t.Fatalf("leftovers beside the copy: %v", entries)
+	}
+	other := filepath.Join(t.TempDir(), "copy.db")
+	copyFile(t, dest, other)
+	cp := openStore(t, other)
+	var check string
+	if err := cp.DB.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("integrity: %q %v", check, err)
+	}
+	a := count(t, cp, `SELECT COUNT(*) FROM settings WHERE key LIKE 'pair-a-%'`)
+	b := count(t, cp, `SELECT COUNT(*) FROM settings WHERE key LIKE 'pair-b-%'`)
+	if a != b || a == 0 {
+		t.Fatalf("torn pairs in the copy: %d and %d", a, b)
+	}
+	// The pause was in place when the copy was taken, and is gone now.
+	v, err := cp.Setting(pauseKey)
+	var until int64
+	fmt.Sscan(v, &until)
+	if err != nil || until < started+3590 || until > started+3700 {
+		t.Fatalf("pause during the backup: %q %v", v, err)
+	}
+	if n := count(t, live, `SELECT COUNT(*) FROM settings WHERE key = '`+pauseKey+`'`); n != 0 {
+		t.Fatal("the pause is still set")
+	}
+
+	// An existing file is never overwritten.
+	was, _ := os.ReadFile(dest)
+	if code, out := cli("backup", dest); code != 1 || !strings.Contains(out, "exists") {
+		t.Fatalf("overwrite: %d %s", code, out)
+	}
+	if now, _ := os.ReadFile(dest); !bytes.Equal(was, now) {
+		t.Fatal("the earlier backup changed")
+	}
+	// A failure leaves no pause behind.
+	if code, out := cli("backup", filepath.Join(dir, "missing", "x.db")); code != 1 || out == "" {
+		t.Fatalf("missing folder: %d %s", code, out)
+	}
+	if v, _ := live.Setting(pauseKey); v != "" {
+		t.Fatal("a failed backup left the pause set")
+	}
+	for _, args := range [][]string{{"backup"}, {"backup", "a", "b"}, {"restore"}} {
+		if code, out := cli(args...); code != 2 || !strings.Contains(out, "usage") {
+			t.Fatalf("%v: %d %s", args, code, out)
+		}
+	}
+}
+
+func TestRestoreSignsEveryoneOut(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TESSERA_DATA_DIR", dir)
+	db := filepath.Join(dir, "tessera.db")
+	st := openStore(t, db)
+	addUser(t, st, "alice")
+	exec(t, st, `INSERT INTO devices (id, user_id, name, platform, created, last_seen) VALUES ('d', 'alice', 'n', 'linux', 1, 1)`)
+	exec(t, st, `INSERT INTO sessions (token_hash, user_id, device_id, created, last_seen) VALUES ('t', 'alice', 'd', 1, 1)`)
+	exec(t, st, `INSERT INTO reset_tokens (token_hash, user_id, expires_at) VALUES ('r', 'alice', 9999999999999)`)
+	backup := filepath.Join(t.TempDir(), "backup.db")
+	if code, out := cli("backup", backup); code != 0 {
+		t.Fatalf("backup: %d %s", code, out)
+	}
+	addUser(t, st, "later")
+	st.Close()
+	was, _ := os.ReadFile(backup)
+
+	code, out := cli("restore", backup)
+	if code != 0 || !strings.Contains(out, "blobs") {
+		t.Fatalf("restore: %d %s", code, out)
+	}
+	if now, _ := os.ReadFile(backup); !bytes.Equal(was, now) {
+		t.Fatal("restore changed the backup file")
+	}
+	got := openStore(t, db)
+	for _, table := range []string{"sessions", "devices", "reset_tokens"} {
+		if n := count(t, got, `SELECT COUNT(*) FROM `+table); n != 0 {
+			t.Errorf("%d rows left in %s", n, table)
+		}
+	}
+	if v, _ := got.Setting(pauseKey); v != "" {
+		t.Error("the backup's pause survived the restore")
+	}
+	if n := count(t, got, `SELECT COUNT(*) FROM users`); n != 1 {
+		t.Errorf("users after restore: %d", n)
+	}
+	got.Close()
+	old := openStore(t, db+".before-restore")
+	if n := count(t, old, `SELECT COUNT(*) FROM users`); n != 2 {
+		t.Errorf("users kept in the old database: %d", n)
+	}
+	old.Close()
+
+	// A second restore would lose the kept database.
+	if code, out := cli("restore", backup); code != 1 || !strings.Contains(out, "before-restore") {
+		t.Fatalf("second restore: %d %s", code, out)
+	}
+}
+
+func TestRestoreKeepsAnUncheckpointedDatabase(t *testing.T) {
+	// A server that was killed leaves its latest writes in the WAL file.
+	src := t.TempDir()
+	st := openStore(t, filepath.Join(src, "tessera.db"))
+	backup := filepath.Join(t.TempDir(), "backup.db")
+	t.Setenv("TESSERA_DATA_DIR", src)
+	if code, out := cli("backup", backup); code != 0 {
+		t.Fatalf("backup: %d %s", code, out)
+	}
+	addUser(t, st, "walonly")
+	dir := t.TempDir()
+	db := filepath.Join(dir, "tessera.db")
+	copyFile(t, filepath.Join(src, "tessera.db"), db)
+	copyFile(t, filepath.Join(src, "tessera.db-wal"), db+"-wal")
+	t.Setenv("TESSERA_DATA_DIR", dir)
+
+	if code, out := cli("restore", backup); code != 0 {
+		t.Fatalf("restore: %d %s", code, out)
+	}
+	got := openStore(t, db)
+	if n := count(t, got, `SELECT COUNT(*) FROM users`); n != 0 {
+		t.Fatalf("the old WAL reached the restored database: %d users", n)
+	}
+	old := openStore(t, db+".before-restore")
+	if n := count(t, old, `SELECT COUNT(*) FROM users`); n != 1 {
+		t.Fatalf("the old database lost its WAL: %d users", n)
+	}
+}
+
+func TestRestoreRefusesBadFiles(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TESSERA_DATA_DIR", dir)
+	db := filepath.Join(dir, "tessera.db")
+	st := openStore(t, db)
+	addUser(t, st, "alice")
+	tmp := t.TempDir()
+	good := filepath.Join(tmp, "good.db")
+	if code, out := cli("backup", good); code != 0 {
+		t.Fatalf("backup: %d %s", code, out)
+	}
+	st.Close()
+
+	newer := filepath.Join(tmp, "newer.db")
+	copyFile(t, good, newer)
+	n := openStore(t, newer)
+	exec(t, n, `INSERT INTO schema_migrations (name) VALUES ('999_future.sql')`)
+	n.Close()
+	junk := filepath.Join(tmp, "junk.db")
+	if err := os.WriteFile(junk, []byte("not a database, however long this line may be"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(tmp, "empty.db")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A database copied by hand while in use keeps writes beside it.
+	half := filepath.Join(tmp, "half.db")
+	copyFile(t, good, half)
+	copyFile(t, good, half+"-wal")
+
+	was, _ := os.ReadFile(db)
+	for _, path := range []string{newer, junk, empty, half, filepath.Join(tmp, "absent.db")} {
+		if code, out := cli("restore", path); code != 1 || out == "" {
+			t.Errorf("%s: %d %s", filepath.Base(path), code, out)
+		}
+	}
+	if now, _ := os.ReadFile(db); !bytes.Equal(was, now) {
+		t.Fatal("a refused restore changed the database")
+	}
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		if strings.Contains(e.Name(), "restor") {
+			t.Errorf("a refused restore left %s", e.Name())
+		}
+	}
+}
+
+func TestRestoreRefusedWhileRunning(t *testing.T) {
+	dir := t.TempDir()
+	backup := filepath.Join(t.TempDir(), "backup.db")
+	_, _, stop := startServer(t, dir)
+	if code, out := cli("backup", backup); code != 0 {
+		t.Fatalf("backup: %d %s", code, out)
+	}
+	if code, out := cli("restore", backup); code != 1 || !strings.Contains(out, "running") {
+		t.Fatalf("restore while serving: %d %s", code, out)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "tessera.db.before-restore")); !os.IsNotExist(err) {
+		t.Fatal("the database was moved")
+	}
+	// Nor may a second server use the folder.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := run(ctx, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil {
+		t.Fatal("a second server started")
+	}
+	stop()
+	if code, out := cli("restore", backup); code != 0 {
+		t.Fatalf("restore after stopping: %d %s", code, out)
+	}
+}
+
+func get(t *testing.T, url string) (int, string) {
+	t.Helper()
+	res, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return res.StatusCode, string(b)
+}
+
+func TestMetricsOffByDefault(t *testing.T) {
+	t.Setenv("TESSERA_METRICS", "")
+	cfg, err := config.Load()
+	if err != nil || cfg.Metrics != "" {
+		t.Fatalf("default: %q %v", cfg.Metrics, err)
+	}
+	url, metricsURL, stop := startServer(t, t.TempDir())
+	if metricsURL != "" {
+		t.Fatal("a metrics listener started")
+	}
+	if code, _ := get(t, url+"/metrics"); code != 404 {
+		t.Fatalf("public /metrics: %d", code)
+	}
+	stop()
+
+	t.Setenv("TESSERA_METRICS", "127.0.0.1:0")
+	url, metricsURL, _ = startServer(t, t.TempDir())
+	if metricsURL == "" || metricsURL == url {
+		t.Fatalf("metrics listener: %q", metricsURL)
+	}
+	if code, _ := get(t, url+"/metrics"); code != 404 {
+		t.Fatalf("public /metrics with metrics on: %d", code)
+	}
+	get(t, url+"/api/v1/health")
+	get(t, url+"/api/v1/vaults/SECRETVAULT/keys")
+	code, out := get(t, metricsURL+"/metrics")
+	if code != 200 || strings.Contains(out, "SECRET") {
+		t.Fatalf("metrics: %d %s", code, out)
+	}
+	for _, want := range []string{
+		`tessera_http_requests_total{route="GET /api/v1/health",code="200"} 1`,
+		`tessera_http_requests_total{route="GET /api/v1/vaults/{id}/keys",code="401"} 1`,
+		"tessera_ws_connections 0\n",
+		"tessera_stored_bytes 0\n",
+		"tessera_housekeeping_last_run_timestamp_seconds ",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if code, _ := get(t, metricsURL+"/api/v1/health"); code != 404 {
+		t.Error("the metrics listener serves the API")
+	}
+}
+
+func TestConfigRejectsABadMetricsAddress(t *testing.T) {
+	t.Setenv("TESSERA_METRICS", "9090")
+	if _, err := config.Load(); err == nil {
+		t.Fatal("accepted an address without a port")
+	}
+}
