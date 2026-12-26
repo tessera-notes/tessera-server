@@ -29,7 +29,7 @@ func TestLoginRefusedWhenPasswordChangesDuringVerification(t *testing.T) {
 	replaced := secret.Hash([]byte("another password"))
 	s.afterVerify = func() { exec(`UPDATE users SET auth_hash = ?`, replaced) }
 
-	_, err = s.Login(context.Background(), "a@example.com", base64.RawURLEncoding.EncodeToString(key), Device{Name: "Phone", Platform: "android"})
+	_, err = s.Login(context.Background(), "192.0.2.1", "a@example.com", base64.RawURLEncoding.EncodeToString(key), Device{Name: "Phone", Platform: "android"})
 	if !errors.Is(err, ErrBadCredentials) {
 		t.Fatalf("login with the replaced password: %v", err)
 	}

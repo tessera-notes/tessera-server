@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/tessera-notes/tessera-server/internal/auth"
 	"github.com/tessera-notes/tessera-server/internal/blobs"
@@ -24,11 +25,17 @@ type Server struct {
 	vaults *vaults.Service
 	hub    *ws.Hub
 	log    *slog.Logger
+	// wsAuthTimeout is how long a WebSocket may take to log in.
+	wsAuthTimeout time.Duration
 }
 
 // New builds the HTTP handler.
 func New(cfg config.Config, st *store.Store, b blobs.Store) http.Handler {
-	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), log: slog.Default()}
+	return newServer(cfg, st, b).handler()
+}
+
+func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
+	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), log: slog.Default(), wsAuthTimeout: 10 * time.Second}
 	s.auth = auth.New(st, func() string { return cfg.SignupMode })
 	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20)
 	s.hub = ws.NewHub()
@@ -41,8 +48,10 @@ func New(cfg config.Config, st *store.Store, b blobs.Store) http.Handler {
 	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version, "maxFileMB": cfg.MaxFileMB})
 	})
-	return cors(s.mux)
+	return s
 }
+
+func (s *Server) handler() http.Handler { return cors(s.mux) }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")

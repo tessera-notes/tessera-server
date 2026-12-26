@@ -3,8 +3,12 @@ package api
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/netip"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/tessera-notes/tessera-server/internal/auth"
 )
@@ -30,11 +34,80 @@ func (s *Server) RequireSession(next http.HandlerFunc) http.HandlerFunc {
 			s.fail(w, err)
 			return
 		}
+		sess.IP = s.clientIP(r)
 		next(w, r.WithContext(context.WithValue(r.Context(), sessionKey, sess)))
 	}
 }
 
 func session(r *http.Request) auth.Session { return r.Context().Value(sessionKey).(auth.Session) }
+
+// clientIP is the address a request is rate limited by: the remote address,
+// or, when that is a trusted proxy, the last hop of X-Forwarded-For that is
+// not one. Anything a client put in the header itself comes before the hops
+// the proxies added, so it is never reached.
+func (s *Server) clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip, ok := parseIP(host)
+	if !ok {
+		return host
+	}
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for i := len(hops) - 1; i >= 0 && s.trustedProxy(ip); i-- {
+		next, ok := parseIP(strings.TrimSpace(hops[i]))
+		if !ok {
+			break
+		}
+		ip = next
+	}
+	return ip.String()
+}
+
+func parseIP(s string) (netip.Addr, bool) {
+	ip, err := netip.ParseAddr(s)
+	if err != nil {
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return netip.Addr{}, false
+		}
+		ip = ap.Addr()
+	}
+	return ip.Unmap().WithZone(""), true
+}
+
+func (s *Server) trustedProxy(ip netip.Addr) bool {
+	return slices.ContainsFunc(s.cfg.TrustedProxies, func(p netip.Prefix) bool { return p.Contains(ip) })
+}
+
+// blobTimeout is how long a blob of size bytes may take to transfer: a
+// minute and a second for every 256 KiB. A size that is unknown or over max
+// counts as max.
+func blobTimeout(size, max int64) time.Duration {
+	if size < 0 || size > max {
+		size = max
+	}
+	const chunk = 256 << 10
+	return time.Minute + time.Duration((size+chunk-1)/chunk)*time.Second
+}
+
+// blobDeadlines replaces the server-wide time limits of this request with
+// those of a blob transfer. The write deadline covers the upload too: the
+// answer is written after the body has arrived.
+func (s *Server) blobDeadlines(w http.ResponseWriter, size int64) {
+	end := time.Now().Add(blobTimeout(size, s.cfg.MaxFileMB<<20))
+	s.setDeadlines(w, end)
+}
+
+// setDeadlines sets the connection's read and write deadlines; the zero time
+// removes them.
+func (s *Server) setDeadlines(w http.ResponseWriter, end time.Time) {
+	rc := http.NewResponseController(w)
+	if err := errors.Join(rc.SetReadDeadline(end), rc.SetWriteDeadline(end)); err != nil {
+		s.log.Warn("cannot set the request deadlines", "err", err)
+	}
+}
 
 // fail maps service errors to protocol responses.
 func (s *Server) fail(w http.ResponseWriter, err error) {

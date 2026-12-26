@@ -128,3 +128,12 @@ func newHandler(t *testing.T, cfg config.Config, st *store.Store) http.Handler {
 }
 
 func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
+
+func jsonMarshal(v any) (string, error) {
+	b, err := json.Marshal(v)
+	return string(b), err
+}
+
+func newBlobs(cfg config.Config) blobs.Store {
+	return blobs.NewDisk(filepath.Join(cfg.DataDir, "blobs"))
+}

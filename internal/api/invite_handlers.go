@@ -15,7 +15,8 @@ func (s *Server) routeInvites() {
 			ExpiresAt  int64  `json:"expiresAt"`
 			SealedKeys string `json:"sealedKeys"`
 		}
-		if !readJSON(w, r, &in) {
+		// The sealed keys alone may be 64 KiB.
+		if !readJSONUpTo(w, r, &in, 128<<10) {
 			return
 		}
 		if err := s.vaults.CreateInvite(r.Context(), r.PathValue("id"), session(r).UserID, in.ID, in.Role, in.ExpiresAt, in.SealedKeys); err != nil {

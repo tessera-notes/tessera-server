@@ -43,7 +43,16 @@ func run(log *slog.Logger) error {
 	if err := st.EnsureSetupCode(log); err != nil {
 		return err
 	}
-	srv := &http.Server{Addr: cfg.Addr, Handler: api.New(cfg, st, blobs.NewDisk(filepath.Join(cfg.DataDir, "blobs"))), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Addr:    cfg.Addr,
+		Handler: api.New(cfg, st, blobs.NewDisk(filepath.Join(cfg.DataDir, "blobs"))),
+		// Blob transfers and the WebSocket replace the read and write
+		// limits with their own.
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	errc := make(chan error, 1)

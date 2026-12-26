@@ -3,6 +3,7 @@ package api
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"net/http"
 
 	"github.com/tessera-notes/tessera-server/internal/vaults"
@@ -62,6 +63,7 @@ func (s *Server) routeVaults() {
 		writeJSON(w, 200, k)
 	}))
 	s.mux.HandleFunc("PUT /api/v1/vaults/{id}/blobs/{blob}", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		s.blobDeadlines(w, r.ContentLength)
 		size, err := s.vaults.PutBlob(r.PathValue("id"), session(r).UserID, r.PathValue("blob"), r.Body)
 		if err != nil {
 			s.fail(w, vaultErr(err))
@@ -76,6 +78,13 @@ func (s *Server) routeVaults() {
 			return
 		}
 		defer rc.Close()
+		size := int64(-1)
+		if f, ok := rc.(interface{ Stat() (fs.FileInfo, error) }); ok {
+			if info, err := f.Stat(); err == nil {
+				size = info.Size()
+			}
+		}
+		s.blobDeadlines(w, size)
 		w.Header().Set("Content-Type", "application/octet-stream")
 		_, _ = io.Copy(w, rc)
 	}))

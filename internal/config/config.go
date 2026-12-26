@@ -3,8 +3,10 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 )
 
 // Config holds every server setting.
@@ -15,6 +17,9 @@ type Config struct {
 	SignupMode    string // "open", "invite" or "closed"
 	MaxFileMB     int64
 	RetentionDays int
+	// TrustedProxies are the reverse proxies whose X-Forwarded-For header
+	// is believed.
+	TrustedProxies []netip.Prefix
 }
 
 // Defaults returns the configuration used when no variable is set.
@@ -51,6 +56,15 @@ func Load() (Config, error) {
 			return c, fmt.Errorf("TESSERA_RETENTION_DAYS must be a positive number, not %q", v)
 		}
 		c.RetentionDays = n
+	}
+	if v := os.Getenv("TESSERA_TRUSTED_PROXIES"); v != "" {
+		for _, s := range strings.Split(v, ",") {
+			p, err := netip.ParsePrefix(strings.TrimSpace(s))
+			if err != nil {
+				return c, fmt.Errorf("TESSERA_TRUSTED_PROXIES must be a comma-separated list of CIDRs, not %q", v)
+			}
+			c.TrustedProxies = append(c.TrustedProxies, p)
+		}
 	}
 	return c, nil
 }

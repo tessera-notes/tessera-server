@@ -76,6 +76,8 @@ type Session struct {
 	Token    string `json:"token"`
 	UserID   string `json:"userId"`
 	DeviceID string `json:"deviceId"`
+	// IP is the address of the request, for rate limits.
+	IP string `json:"-"`
 }
 
 // User is the public view of an account.
@@ -163,11 +165,21 @@ func (in *SignupInput) validate() error {
 	return nil
 }
 
-// Signup creates an account and its first device session.
-func (s *Service) Signup(ctx context.Context, in SignupInput) (Session, bool, error) {
+// Signup creates an account and its first device session. Refused attempts
+// count against the rate limit of ip, which bounds guesses of the setup code.
+func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Session, _ bool, err error) {
 	if err := in.validate(); err != nil {
 		return Session{}, false, err
 	}
+	at, ok := s.limiter.reserve(ipKey(ip))
+	if !ok {
+		return Session{}, false, ErrRateLimited
+	}
+	defer func() {
+		if err == nil {
+			s.limiter.release(ipKey(ip), at)
+		}
+	}()
 	n, err := s.st.UserCount()
 	if err != nil {
 		return Session{}, false, err
@@ -265,7 +277,7 @@ type LoginResult struct {
 }
 
 // Login checks the client's authKey and opens a new device session.
-func (s *Service) Login(ctx context.Context, email, authKeyB64 string, d Device) (LoginResult, error) {
+func (s *Service) Login(ctx context.Context, ip, email, authKeyB64 string, d Device) (LoginResult, error) {
 	email = normEmail(email)
 	if !validDevice(d) {
 		return LoginResult{}, ValidationError{"device"}
@@ -282,7 +294,7 @@ func (s *Service) Login(ctx context.Context, email, authKeyB64 string, d Device)
 		return LoginResult{}, err
 	}
 	// Verify runs Argon2id even for unknown emails so timing matches.
-	if err := s.verify(email, authKey, hash); err != nil {
+	if err := s.verify(ip, email, authKey, hash); err != nil {
 		return LoginResult{}, err
 	}
 	if s.afterVerify != nil {
@@ -324,23 +336,35 @@ func (s *Service) Logout(sess Session) error {
 	return err
 }
 
-// verify checks authKey against hash under the rate limit of email. The
-// attempt is counted before the slow check, so parallel guesses cannot pass
-// the limit together, and given back when the key turns out to be right.
-func (s *Service) verify(email string, authKey []byte, hash string) error {
-	at, ok := s.limiter.reserve(email)
+// verify checks authKey against hash under the rate limits of email and of
+// the client's address. The attempt is counted before the slow check, so
+// parallel guesses cannot pass a limit together, and given back when the key
+// turns out to be right.
+func (s *Service) verify(ip, email string, authKey []byte, hash string) error {
+	byEmail, ok := s.limiter.reserve(emailKey(email))
 	if !ok {
+		return ErrRateLimited
+	}
+	byIP, ok := s.limiter.reserve(ipKey(ip))
+	if !ok {
+		s.limiter.release(emailKey(email), byEmail)
 		return ErrRateLimited
 	}
 	if !secret.Verify(authKey, hash) {
 		return ErrBadCredentials
 	}
-	s.limiter.release(email, at)
+	s.limiter.release(emailKey(email), byEmail)
+	s.limiter.release(ipKey(ip), byIP)
 	return nil
 }
 
+// The limiter keys of an account and of a client address.
+func emailKey(email string) string { return "email:" + email }
+
+func ipKey(ip string) string { return "ip:" + ip }
+
 // checkPassword verifies the signed-in user's authKey under the login rate
-// limit and returns the stored hash it matched. A write that depends on the
+// limits and returns the stored hash it matched. A write that depends on the
 // check must still find that hash inside its transaction.
 func (s *Service) checkPassword(sess Session, authKeyB64 string) (string, error) {
 	var email, hash string
@@ -351,7 +375,7 @@ func (s *Service) checkPassword(sess Session, authKeyB64 string) (string, error)
 	if err != nil {
 		authKey = nil
 	}
-	if err := s.verify(email, authKey, hash); err != nil {
+	if err := s.verify(sess.IP, email, authKey, hash); err != nil {
 		return "", err
 	}
 	return hash, nil

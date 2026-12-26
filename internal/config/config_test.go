@@ -1,0 +1,26 @@
+package config
+
+import (
+	"net/netip"
+	"slices"
+	"testing"
+)
+
+func TestTrustedProxies(t *testing.T) {
+	c, err := Load()
+	if err != nil || len(c.TrustedProxies) != 0 {
+		t.Fatalf("default: %v %v", c.TrustedProxies, err)
+	}
+	t.Setenv("TESSERA_TRUSTED_PROXIES", "10.0.0.0/8, fd00::/8,192.168.1.7/32")
+	c, err = Load()
+	want := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("fd00::/8"), netip.MustParsePrefix("192.168.1.7/32")}
+	if err != nil || !slices.Equal(c.TrustedProxies, want) {
+		t.Fatalf("parsed: %v %v", c.TrustedProxies, err)
+	}
+	for _, bad := range []string{"10.0.0.1", "nonsense", "10.0.0.0/8,", "10.0.0.0/33"} {
+		t.Setenv("TESSERA_TRUSTED_PROXIES", bad)
+		if _, err := Load(); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
