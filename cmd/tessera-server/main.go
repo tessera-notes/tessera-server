@@ -42,6 +42,9 @@ func run(ctx context.Context, log *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if cfg.RetentionSeconds > 0 {
+		log.Warn("TESSERA_RETENTION_SECONDS is a test-only setting: replaced versions are kept for seconds, not days", "seconds", cfg.RetentionSeconds)
+	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		return err
 	}

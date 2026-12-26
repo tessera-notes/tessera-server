@@ -289,4 +289,5 @@ The Tailscale image is pinned to one version in `compose.tailscale.yml`, so it c
 - **Switching recipes:** run `docker compose down`, change `COMPOSE_FILE`, then `docker compose up -d --build`. The server's data stays.
 - **Is it up?** Open `https://your-address/api/v1/health` in a browser.
 - **Metrics:** off by default. If you set `TESSERA_METRICS`, **never publish that port**: it has no password. Keep it on the Docker network or on a private interface.
+- **Retention:** `TESSERA_RETENTION_DAYS` (default 30) is how long replaced and deleted file versions are kept. `TESSERA_RETENTION_SECONDS` is a test-only setting for automated tests that replaces it with seconds; the server warns when it is set. Never set it on a real server.
 - **Network clash:** if Docker reports that the pool overlaps another network, set `TESSERA_NET` in `.env` to another unused range, such as `10.99.1`. In the Docker-proxy setup above, use the same range in `TESSERA_TRUSTED_PROXIES`.

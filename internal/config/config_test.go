@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestTrustedProxies(t *testing.T) {
@@ -35,6 +36,25 @@ func TestDefaultQuota(t *testing.T) {
 	}
 	for _, bad := range []string{"-1", "lots", "1.5", "1073741825"} {
 		t.Setenv("TESSERA_DEFAULT_QUOTA_MB", bad)
+		if _, err := Load(); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
+
+func TestRetentionSeconds(t *testing.T) {
+	c, err := Load()
+	if err != nil || c.RetentionSeconds != 0 || c.Retention() != 30*24*time.Hour {
+		t.Fatalf("default: %d %v %v", c.RetentionSeconds, c.Retention(), err)
+	}
+	t.Setenv("TESSERA_RETENTION_DAYS", "7")
+	t.Setenv("TESSERA_RETENTION_SECONDS", "3")
+	c, err = Load()
+	if err != nil || c.RetentionDays != 7 || c.Retention() != 3*time.Second {
+		t.Fatalf("set: %d %v %v", c.RetentionDays, c.Retention(), err)
+	}
+	for _, bad := range []string{"0", "-1", "soon", "1.5"} {
+		t.Setenv("TESSERA_RETENTION_SECONDS", bad)
 		if _, err := Load(); err == nil {
 			t.Errorf("%q was accepted", bad)
 		}

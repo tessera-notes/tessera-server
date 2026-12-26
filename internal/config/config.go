@@ -19,6 +19,11 @@ type Config struct {
 	SignupMode    string // "open", "invite" or "closed"
 	MaxFileMB     int64
 	RetentionDays int
+	// RetentionSeconds, from TESSERA_RETENTION_SECONDS, is a test-only
+	// override: when above 0 it replaces RetentionDays, so tests can see
+	// housekeeping prune versions within seconds. Never set it on a real
+	// server: replaced versions would be gone almost at once.
+	RetentionSeconds int
 	// DefaultQuotaMB is the storage each account may own unless the admin
 	// sets another; 0 means unlimited.
 	DefaultQuotaMB int64
@@ -34,8 +39,14 @@ type Config struct {
 // quota in bytes never overflows.
 const MaxQuotaMB = 1 << 30
 
-// Retention is how long housekeeping keeps replaced versions.
-func (c Config) Retention() time.Duration { return time.Duration(c.RetentionDays) * 24 * time.Hour }
+// Retention is how long housekeeping keeps replaced versions:
+// RetentionDays, or the test-only RetentionSeconds when it is set.
+func (c Config) Retention() time.Duration {
+	if c.RetentionSeconds > 0 {
+		return time.Duration(c.RetentionSeconds) * time.Second
+	}
+	return time.Duration(c.RetentionDays) * 24 * time.Hour
+}
 
 // Defaults returns the configuration used when no variable is set.
 func Defaults() Config {
@@ -84,6 +95,14 @@ func Load() (Config, error) {
 			return c, fmt.Errorf("TESSERA_RETENTION_DAYS must be a positive number, not %q", v)
 		}
 		c.RetentionDays = n
+	}
+	// Test-only: see RetentionSeconds.
+	if v := os.Getenv("TESSERA_RETENTION_SECONDS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return c, fmt.Errorf("TESSERA_RETENTION_SECONDS (test-only) must be a positive number, not %q", v)
+		}
+		c.RetentionSeconds = n
 	}
 	if v := os.Getenv("TESSERA_TRUSTED_PROXIES"); v != "" {
 		for _, s := range strings.Split(v, ",") {
