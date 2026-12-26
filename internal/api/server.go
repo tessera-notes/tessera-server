@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/tessera-notes/tessera-server/internal/admin"
 	"github.com/tessera-notes/tessera-server/internal/auth"
 	"github.com/tessera-notes/tessera-server/internal/blobs"
 	"github.com/tessera-notes/tessera-server/internal/config"
@@ -22,6 +23,7 @@ type Server struct {
 	store  *store.Store
 	mux    *http.ServeMux
 	auth   *auth.Service
+	admin  *admin.Service
 	vaults *vaults.Service
 	hub    *ws.Hub
 	log    *slog.Logger
@@ -36,7 +38,8 @@ func New(cfg config.Config, st *store.Store, b blobs.Store) http.Handler {
 
 func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
 	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), log: slog.Default(), wsAuthTimeout: 10 * time.Second}
-	s.auth = auth.New(st, func() string { return cfg.SignupMode })
+	s.admin = admin.New(st, admin.Env{SignupMode: cfg.SignupMode, DefaultQuotaMB: cfg.DefaultQuotaMB})
+	s.auth = auth.New(st, s.admin.SignupMode)
 	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20)
 	s.hub = ws.NewHub()
 	s.routeAuth()
@@ -45,6 +48,7 @@ func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
 	s.routeSharing()
 	s.routeInvites()
 	s.routeHistory()
+	s.routeAdmin()
 	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version, "maxFileMB": cfg.MaxFileMB})
 	})
@@ -71,7 +75,7 @@ func cors(next http.Handler) http.Handler {
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", "*")
 		if r.Method == http.MethodOptions {
-			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 			h.Set("Access-Control-Max-Age", "86400")
 			w.WriteHeader(http.StatusNoContent)

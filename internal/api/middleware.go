@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/tessera-notes/tessera-server/internal/admin"
 	"github.com/tessera-notes/tessera-server/internal/auth"
 )
 
@@ -37,6 +38,23 @@ func (s *Server) RequireSession(next http.HandlerFunc) http.HandlerFunc {
 		sess.IP = s.clientIP(r)
 		next(w, r.WithContext(context.WithValue(r.Context(), sessionKey, sess)))
 	}
+}
+
+// RequireAdmin is RequireSession for enabled admins only; others get 403
+// forbidden. Admin rights are read on every request.
+func (s *Server) RequireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		ok, err := s.admin.IsAdmin(session(r).UserID)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		if !ok {
+			writeError(w, http.StatusForbidden, "forbidden")
+			return
+		}
+		next(w, r)
+	})
 }
 
 func session(r *http.Request) auth.Session { return r.Context().Value(sessionKey).(auth.Session) }
@@ -116,8 +134,11 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 	switch {
 	case errors.As(err, &ve):
 		writeError(w, http.StatusBadRequest, "bad_request")
-	case errors.Is(err, auth.ErrSetupCodeRequired), errors.Is(err, auth.ErrSignupClosed), errors.Is(err, errForbidden):
+	case errors.Is(err, auth.ErrSetupCodeRequired), errors.Is(err, auth.ErrSignupClosed), errors.Is(err, auth.ErrBadSignupCode),
+		errors.Is(err, auth.ErrAccountDisabled), errors.Is(err, errForbidden), errors.Is(err, admin.ErrForbidden):
 		writeError(w, http.StatusForbidden, err.Error())
+	case errors.Is(err, admin.ErrLastAdmin), errors.Is(err, admin.ErrSelf):
+		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, auth.ErrEmailTaken), errors.Is(err, errExists), errors.Is(err, errStale), errors.Is(err, errAlreadyMember), errors.Is(err, errUsed), errors.Is(err, auth.ErrAlreadySet), errors.Is(err, auth.ErrStale):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, errExpired):
@@ -126,9 +147,9 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnauthorized, err.Error())
 	case errors.Is(err, auth.ErrRateLimited):
 		writeError(w, http.StatusTooManyRequests, err.Error())
-	case errors.Is(err, auth.ErrNotFound), errors.Is(err, errNotFound):
+	case errors.Is(err, auth.ErrNotFound), errors.Is(err, errNotFound), errors.Is(err, admin.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found")
-	case errors.Is(err, errBadRequest):
+	case errors.Is(err, errBadRequest), errors.Is(err, admin.ErrBadRequest):
 		writeError(w, http.StatusBadRequest, "bad_request")
 	case errors.Is(err, errTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large")

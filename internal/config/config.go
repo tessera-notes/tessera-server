@@ -17,10 +17,17 @@ type Config struct {
 	SignupMode    string // "open", "invite" or "closed"
 	MaxFileMB     int64
 	RetentionDays int
+	// DefaultQuotaMB is the storage each account may own unless the admin
+	// sets another; 0 means unlimited.
+	DefaultQuotaMB int64
 	// TrustedProxies are the reverse proxies whose X-Forwarded-For header
 	// is believed.
 	TrustedProxies []netip.Prefix
 }
+
+// MaxQuotaMB is the largest quota that can be set, a petabyte, so that a
+// quota in bytes never overflows.
+const MaxQuotaMB = 1 << 30
 
 // Defaults returns the configuration used when no variable is set.
 func Defaults() Config {
@@ -49,6 +56,13 @@ func Load() (Config, error) {
 			return c, fmt.Errorf("TESSERA_MAX_FILE_MB must be a positive number, not %q", v)
 		}
 		c.MaxFileMB = n
+	}
+	if v := os.Getenv("TESSERA_DEFAULT_QUOTA_MB"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 || n > MaxQuotaMB {
+			return c, fmt.Errorf("TESSERA_DEFAULT_QUOTA_MB must be 0 (unlimited) or a positive number of megabytes, not %q", v)
+		}
+		c.DefaultQuotaMB = n
 	}
 	if v := os.Getenv("TESSERA_RETENTION_DAYS"); v != "" {
 		n, err := strconv.Atoi(v)

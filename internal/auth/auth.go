@@ -33,6 +33,12 @@ var (
 	// ErrStale: the keyring sent with a key replacement is not the next
 	// version of the stored one.
 	ErrStale = errors.New("stale")
+	// ErrBadSignupCode: invite-only sign-up without a valid sign-up code or
+	// open vault invite.
+	ErrBadSignupCode = errors.New("bad_signup_code")
+	// ErrAccountDisabled: an admin disabled the account. Only said to
+	// someone who proved they know the password.
+	ErrAccountDisabled = errors.New("account_disabled")
 )
 
 // KDF describes the client's password derivation parameters.
@@ -68,7 +74,11 @@ type SignupInput struct {
 	EncNextKey         string `json:"encNextKey"`
 	EncNextKeyRecovery string `json:"encNextKeyRecovery"`
 	SetupCode          string `json:"setupCode"`
-	Device             Device `json:"device"`
+	// In invite-only mode a sign-up needs a sign-up code or the id of an
+	// open vault invite, which it does not consume.
+	SignupCode string `json:"signupCode"`
+	InviteID   string `json:"inviteId"`
+	Device     Device `json:"device"`
 }
 
 // Session is an authenticated device session.
@@ -150,6 +160,10 @@ func (in *SignupInput) validate() error {
 		return ValidationError{"recoveryAuth"}
 	case !validDevice(in.Device):
 		return ValidationError{"device"}
+	case len(in.SignupCode) > 100:
+		return ValidationError{"signupCode"}
+	case len(in.InviteID) > 100:
+		return ValidationError{"inviteId"}
 	}
 	if in.NextSignHash == "" && in.EncNextKey == "" && in.EncNextKeyRecovery == "" {
 		return nil
@@ -184,12 +198,12 @@ func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Sess
 	if err != nil {
 		return Session{}, false, err
 	}
-	first := n == 0
+	first, mode := n == 0, s.signupMode()
 	if first {
 		if in.SetupCode == "" || !s.st.CheckSetupCode(in.SetupCode) {
 			return Session{}, false, ErrSetupCodeRequired
 		}
-	} else if s.signupMode() != "open" {
+	} else if mode != "open" && mode != "invite" {
 		return Session{}, false, ErrSignupClosed
 	}
 	authKey, _ := base64.RawURLEncoding.DecodeString(in.AuthKey)
@@ -210,6 +224,14 @@ func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Sess
 		// Another sign-up won the race for the first account.
 		return Session{}, false, ErrSetupCodeRequired
 	}
+	userID, now := ids.New(), store.Now()
+	// Checked before the email, so that without a code nobody learns which
+	// emails have accounts.
+	if !first && mode == "invite" {
+		if err := admit(tx, in, userID, now); err != nil {
+			return Session{}, false, err
+		}
+	}
 	var taken int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE email = ?`, in.Email).Scan(&taken); err != nil {
 		return Session{}, false, err
@@ -217,7 +239,6 @@ func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Sess
 	if taken > 0 {
 		return Session{}, false, ErrEmailTaken
 	}
-	userID, now := ids.New(), store.Now()
 	if _, err := tx.Exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, next_sign_hash, enc_next_key, enc_next_key_recovery, is_admin, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		userID, in.Email, in.KdfSalt, string(kdf), authHash, in.BoxPublic, in.SignPublic, in.EncPrivateMaster, in.EncPrivateRecovery, recoveryHash, in.NextSignHash, in.EncNextKey, in.EncNextKeyRecovery, first, now); err != nil {
 		return Session{}, false, err
@@ -232,6 +253,34 @@ func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Sess
 		return Session{}, false, err
 	}
 	return sess, first, tx.Commit()
+}
+
+// admit lets an invite-only sign-up through with an open, unexpired invite
+// to a vault of an enabled owner, or else by spending an unused, unexpired
+// sign-up code on userID.
+func admit(tx *sql.Tx, in SignupInput, userID string, now int64) error {
+	if ids.Valid(in.InviteID) {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM invites i JOIN vaults v ON v.id = i.vault_id JOIN users u ON u.id = v.owner_id
+			WHERE i.id = ? AND i.status = 'open' AND i.expires_at > ? AND u.disabled = 0`, in.InviteID, now).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+	}
+	if strings.TrimSpace(in.SignupCode) == "" {
+		return ErrBadSignupCode
+	}
+	res, err := tx.Exec(`UPDATE signup_codes SET used_by = ? WHERE code_hash = ? AND used_by IS NULL AND expires_at > ?`, userID, secret.SignupCodeHash(in.SignupCode), now)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		err = ErrBadSignupCode
+	}
+	return err
 }
 
 func newSession(tx *sql.Tx, userID string, d Device) (Session, error) {
@@ -314,11 +363,12 @@ func (s *Service) Login(ctx context.Context, ip, email, authKeyB64 string, d Dev
 	return res, tx.Commit()
 }
 
-// Authenticate resolves a token to its session and marks it seen.
+// Authenticate resolves a token to its session and marks it seen. Sessions
+// of disabled accounts count as revoked.
 func (s *Service) Authenticate(token string) (Session, error) {
 	h := secret.TokenHash(token)
 	sess := Session{Token: token}
-	err := s.st.DB.QueryRow(`SELECT user_id, device_id FROM sessions WHERE token_hash = ?`, h).Scan(&sess.UserID, &sess.DeviceID)
+	err := s.st.DB.QueryRow(`SELECT s.user_id, s.device_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND u.disabled = 0`, h).Scan(&sess.UserID, &sess.DeviceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrRevoked
 	}
@@ -382,20 +432,26 @@ func (s *Service) checkPassword(sess Session, authKeyB64 string) (string, error)
 }
 
 // beginAsUser opens a transaction and fails with ErrBadCredentials when the
-// password changed since hash was read.
+// password changed since hash was read, and with ErrAccountDisabled when the
+// account is disabled.
 func (s *Service) beginAsUser(ctx context.Context, sess Session, hash string) (*sql.Tx, error) {
 	tx, err := s.st.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	var current string
-	if err := tx.QueryRow(`SELECT auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&current); err != nil {
+	var disabled bool
+	if err := tx.QueryRow(`SELECT auth_hash, disabled FROM users WHERE id = ?`, sess.UserID).Scan(&current, &disabled); err != nil {
 		tx.Rollback()
 		return nil, err
 	}
 	if current != hash {
 		tx.Rollback()
 		return nil, ErrBadCredentials
+	}
+	if disabled {
+		tx.Rollback()
+		return nil, ErrAccountDisabled
 	}
 	return tx, nil
 }

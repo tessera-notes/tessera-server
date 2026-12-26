@@ -94,3 +94,11 @@ func TokenHash(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return enc.EncodeToString(sum[:])
 }
+
+// SignupCodeHash is the stored form of a sign-up code: SHA-256 of the code
+// in capitals without spaces or dashes, base64url. A code carries 128 random
+// bits, so a fast hash is enough.
+func SignupCodeHash(code string) string {
+	code = strings.ToUpper(strings.NewReplacer(" ", "", "-", "").Replace(code))
+	return TokenHash(code)
+}

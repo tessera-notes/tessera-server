@@ -24,3 +24,19 @@ func TestTrustedProxies(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultQuota(t *testing.T) {
+	if c, err := Load(); err != nil || c.DefaultQuotaMB != 0 {
+		t.Fatalf("default: %d %v", c.DefaultQuotaMB, err)
+	}
+	t.Setenv("TESSERA_DEFAULT_QUOTA_MB", "2048")
+	if c, err := Load(); err != nil || c.DefaultQuotaMB != 2048 {
+		t.Fatalf("set: %d %v", c.DefaultQuotaMB, err)
+	}
+	for _, bad := range []string{"-1", "lots", "1.5", "1073741825"} {
+		t.Setenv("TESSERA_DEFAULT_QUOTA_MB", bad)
+		if _, err := Load(); err == nil {
+			t.Errorf("%q was accepted", bad)
+		}
+	}
+}

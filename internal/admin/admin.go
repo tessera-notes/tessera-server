@@ -1,0 +1,414 @@
+// Package admin implements the server administration: the settings an admin
+// may change, the accounts list, disabling accounts and sign-up codes. It
+// sees only emails, sizes, timestamps and counts, never notes or file names.
+package admin
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/base32"
+	"encoding/json"
+	"errors"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/tessera-notes/tessera-server/internal/config"
+	"github.com/tessera-notes/tessera-server/internal/ids"
+	"github.com/tessera-notes/tessera-server/internal/secret"
+	"github.com/tessera-notes/tessera-server/internal/store"
+)
+
+// Errors map to protocol error codes.
+var (
+	ErrForbidden  = errors.New("forbidden")
+	ErrNotFound   = errors.New("not_found")
+	ErrBadRequest = errors.New("bad_request")
+	// ErrLastAdmin: the change would leave no enabled admin.
+	ErrLastAdmin = errors.New("last_admin")
+	// ErrSelf: an admin tried to disable its own account.
+	ErrSelf = errors.New("self")
+)
+
+// The settings keys an admin value is stored under.
+const (
+	KeySignupMode     = "signup_mode"
+	KeyDefaultQuotaMB = "default_quota_mb"
+)
+
+// Sign-up code lifetimes, in days.
+const (
+	DefaultCodeDays = 7
+	MaxCodeDays     = 30
+	maxNote         = 200
+	dayMs           = 24 * 60 * 60 * 1000
+)
+
+// Env holds the environment's values of the admin-changeable settings.
+type Env struct {
+	SignupMode     string
+	DefaultQuotaMB int64
+}
+
+// Service implements the admin operations.
+type Service struct {
+	st  *store.Store
+	env Env
+}
+
+// New creates the service.
+func New(st *store.Store, env Env) *Service { return &Service{st: st, env: env} }
+
+// Value is a setting and where it comes from: "admin" when stored by an
+// admin, "env" when it is the environment's.
+type Value[T any] struct {
+	Value  T      `json:"value"`
+	Source string `json:"source"`
+}
+
+// Settings are the admin-changeable settings in effect.
+type Settings struct {
+	SignupMode     Value[string] `json:"signupMode"`
+	DefaultQuotaMB Value[int64]  `json:"defaultQuotaMB"`
+}
+
+func validMode(m string) bool { return m == "open" || m == "invite" || m == "closed" }
+
+func validQuota(n int64) bool { return n >= 0 && n <= config.MaxQuotaMB }
+
+// Settings reads the settings in effect. A stored value wins over the
+// environment; one that does not parse is ignored.
+func (s *Service) Settings() (Settings, error) {
+	out := Settings{
+		SignupMode:     Value[string]{s.env.SignupMode, "env"},
+		DefaultQuotaMB: Value[int64]{s.env.DefaultQuotaMB, "env"},
+	}
+	mode, err := s.st.Setting(KeySignupMode)
+	if err != nil {
+		return Settings{}, err
+	}
+	if validMode(mode) {
+		out.SignupMode = Value[string]{mode, "admin"}
+	}
+	quota, err := s.st.Setting(KeyDefaultQuotaMB)
+	if err != nil {
+		return Settings{}, err
+	}
+	if n, err := strconv.ParseInt(quota, 10, 64); err == nil && validQuota(n) {
+		out.DefaultQuotaMB = Value[int64]{n, "admin"}
+	}
+	return out, nil
+}
+
+// SignupMode is the sign-up mode in effect. When the database cannot be
+// read, sign-up is closed.
+func (s *Service) SignupMode() string {
+	set, err := s.Settings()
+	if err != nil {
+		return "closed"
+	}
+	return set.SignupMode.Value
+}
+
+// Optional is a JSON field that may be missing, null or a value.
+type Optional[T any] struct {
+	Set   bool
+	Null  bool
+	Value T
+}
+
+// UnmarshalJSON records that the field was present.
+func (o *Optional[T]) UnmarshalJSON(b []byte) error {
+	o.Set = true
+	if bytes.Equal(b, []byte("null")) {
+		o.Null = true
+		return nil
+	}
+	return json.Unmarshal(b, &o.Value)
+}
+
+// SettingsInput changes settings. A missing field stays; null hands the
+// setting back to the environment.
+type SettingsInput struct {
+	SignupMode     Optional[string] `json:"signupMode"`
+	DefaultQuotaMB Optional[int64]  `json:"defaultQuotaMB"`
+}
+
+// UpdateSettings stores the changed settings and returns those in effect.
+func (s *Service) UpdateSettings(ctx context.Context, in SettingsInput) (Settings, error) {
+	if in.SignupMode.Set && !in.SignupMode.Null && !validMode(in.SignupMode.Value) ||
+		in.DefaultQuotaMB.Set && !in.DefaultQuotaMB.Null && !validQuota(in.DefaultQuotaMB.Value) {
+		return Settings{}, ErrBadRequest
+	}
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Settings{}, err
+	}
+	defer tx.Rollback()
+	if err := setTx(tx, KeySignupMode, in.SignupMode, func(v string) string { return v }); err != nil {
+		return Settings{}, err
+	}
+	if err := setTx(tx, KeyDefaultQuotaMB, in.DefaultQuotaMB, func(v int64) string { return strconv.FormatInt(v, 10) }); err != nil {
+		return Settings{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Settings{}, err
+	}
+	return s.Settings()
+}
+
+func setTx[T any](tx *sql.Tx, key string, o Optional[T], format func(T) string) error {
+	var err error
+	switch {
+	case !o.Set:
+	case o.Null:
+		_, err = tx.Exec(`DELETE FROM settings WHERE key = ?`, key)
+	default:
+		_, err = tx.Exec(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, format(o.Value))
+	}
+	return err
+}
+
+// ResetSettings removes every admin value, so the environment's apply. It
+// returns the keys it cleared.
+func (s *Service) ResetSettings() ([]string, error) {
+	keys := []string{KeySignupMode, KeyDefaultQuotaMB}
+	_, err := s.st.DB.Exec(`DELETE FROM settings WHERE key IN (?, ?)`, keys[0], keys[1])
+	return keys, err
+}
+
+// IsAdmin reports whether the user is an enabled admin.
+func (s *Service) IsAdmin(userID string) (bool, error) {
+	var ok bool
+	err := s.st.DB.QueryRow(`SELECT is_admin = 1 AND disabled = 0 FROM users WHERE id = ?`, userID).Scan(&ok)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return ok, err
+}
+
+// User is one entry of the accounts list.
+type User struct {
+	ID      string `json:"id"`
+	Email   string `json:"email"`
+	Created int64  `json:"created"`
+	// LastSeen is the newest last_seen of the user's devices, 0 when it has
+	// none.
+	LastSeen   int64 `json:"lastSeen"`
+	OwnedBytes int64 `json:"ownedBytes"`
+	// QuotaMB is nil when the default applies.
+	QuotaMB  *int64 `json:"quotaMB"`
+	Disabled bool   `json:"disabled"`
+	Admin    bool   `json:"admin"`
+}
+
+const userSelect = `SELECT u.id, u.email, u.created, COALESCE((SELECT MAX(d.last_seen) FROM devices d WHERE d.user_id = u.id), 0),
+	u.owned_bytes, u.quota_mb, u.disabled, u.is_admin FROM users u`
+
+type scanner interface{ Scan(...any) error }
+
+func scanUser(row scanner) (User, error) {
+	var u User
+	var quota sql.NullInt64
+	if err := row.Scan(&u.ID, &u.Email, &u.Created, &u.LastSeen, &u.OwnedBytes, &quota, &u.Disabled, &u.Admin); err != nil {
+		return User{}, err
+	}
+	if quota.Valid {
+		u.QuotaMB = &quota.Int64
+	}
+	return u, nil
+}
+
+// Users lists every account, oldest first.
+func (s *Service) Users() ([]User, error) {
+	rows, err := s.st.DB.Query(userSelect + ` ORDER BY u.created, u.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []User{}
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// UserInput changes an account; missing fields stay. A null quotaMB goes
+// back to the default.
+type UserInput struct {
+	Disabled *bool           `json:"disabled"`
+	QuotaMB  Optional[int64] `json:"quotaMB"`
+	Admin    *bool           `json:"admin"`
+}
+
+// UpdateUser applies an admin's change to an account. Disabling deletes the
+// account's sessions and devices in the same transaction; its vaults and
+// memberships stay. The caller must close the account's connections after.
+func (s *Service) UpdateUser(ctx context.Context, callerID, id string, in UserInput) (User, error) {
+	if in.QuotaMB.Set && !in.QuotaMB.Null && !validQuota(in.QuotaMB.Value) {
+		return User{}, ErrBadRequest
+	}
+	if in.Disabled != nil && *in.Disabled && id == callerID {
+		return User{}, ErrSelf
+	}
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return User{}, err
+	}
+	defer tx.Rollback()
+	// The caller's rights are checked again where the change is made.
+	var allowed bool
+	if err := tx.QueryRow(`SELECT is_admin = 1 AND disabled = 0 FROM users WHERE id = ?`, callerID).Scan(&allowed); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return User{}, err
+	}
+	if !allowed {
+		return User{}, ErrForbidden
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE id = ?`, id).Scan(&n); err != nil {
+		return User{}, err
+	}
+	if n == 0 {
+		return User{}, ErrNotFound
+	}
+	if in.Admin != nil {
+		if _, err := tx.Exec(`UPDATE users SET is_admin = ? WHERE id = ?`, *in.Admin, id); err != nil {
+			return User{}, err
+		}
+	}
+	if in.Disabled != nil {
+		if _, err := tx.Exec(`UPDATE users SET disabled = ? WHERE id = ?`, *in.Disabled, id); err != nil {
+			return User{}, err
+		}
+		if *in.Disabled {
+			for _, q := range []string{`DELETE FROM sessions WHERE user_id = ?`, `DELETE FROM devices WHERE user_id = ?`} {
+				if _, err := tx.Exec(q, id); err != nil {
+					return User{}, err
+				}
+			}
+		}
+	}
+	if in.QuotaMB.Set {
+		var quota any
+		if !in.QuotaMB.Null {
+			quota = in.QuotaMB.Value
+		}
+		if _, err := tx.Exec(`UPDATE users SET quota_mb = ? WHERE id = ?`, quota, id); err != nil {
+			return User{}, err
+		}
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE is_admin = 1 AND disabled = 0`).Scan(&n); err != nil {
+		return User{}, err
+	}
+	if n == 0 {
+		return User{}, ErrLastAdmin
+	}
+	u, err := scanUser(tx.QueryRow(userSelect+` WHERE u.id = ?`, id))
+	if err != nil {
+		return User{}, err
+	}
+	return u, tx.Commit()
+}
+
+// MakeAdmin makes the account with this email an enabled admin, for an
+// operator locked out of the admin section. It reports whether the account
+// was disabled.
+func (s *Service) MakeAdmin(ctx context.Context, email string) (wasDisabled bool, err error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	err = tx.QueryRow(`SELECT disabled FROM users WHERE email = ?`, email).Scan(&wasDisabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE users SET is_admin = 1, disabled = 0 WHERE email = ?`, email); err != nil {
+		return false, err
+	}
+	return wasDisabled, tx.Commit()
+}
+
+// NewCode is a freshly created sign-up code, the only time it is shown.
+type NewCode struct {
+	ID        string `json:"id"`
+	Code      string `json:"code"`
+	ExpiresAt int64  `json:"expiresAt"`
+}
+
+// Code is one entry of the sign-up codes list, without the code.
+type Code struct {
+	ID        string `json:"id"`
+	Note      string `json:"note"`
+	Created   int64  `json:"created"`
+	ExpiresAt int64  `json:"expiresAt"`
+	// UsedBy is the account that signed up with the code, nil while unused.
+	UsedBy *string `json:"usedBy"`
+}
+
+// CreateSignupCode makes a single-use sign-up code that lasts days (0 means
+// the default). Only its hash is stored.
+func (s *Service) CreateSignupCode(note string, days int) (NewCode, error) {
+	if days == 0 {
+		days = DefaultCodeDays
+	}
+	if days < 1 || days > MaxCodeDays || len(note) > maxNote || !utf8.ValidString(note) {
+		return NewCode{}, ErrBadRequest
+	}
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return NewCode{}, err
+	}
+	now := store.Now()
+	c := NewCode{ID: ids.New(), Code: base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw), ExpiresAt: now + int64(days)*dayMs}
+	if _, err := s.st.DB.Exec(`INSERT INTO signup_codes (id, code_hash, note, created, expires_at) VALUES (?,?,?,?,?)`,
+		c.ID, secret.SignupCodeHash(c.Code), note, now, c.ExpiresAt); err != nil {
+		return NewCode{}, err
+	}
+	return c, nil
+}
+
+// SignupCodes lists every sign-up code, newest first.
+func (s *Service) SignupCodes() ([]Code, error) {
+	rows, err := s.st.DB.Query(`SELECT id, note, created, expires_at, used_by FROM signup_codes ORDER BY created DESC, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Code{}
+	for rows.Next() {
+		var c Code
+		var used sql.NullString
+		if err := rows.Scan(&c.ID, &c.Note, &c.Created, &c.ExpiresAt, &used); err != nil {
+			return nil, err
+		}
+		if used.Valid {
+			c.UsedBy = &used.String
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// DeleteSignupCode removes a sign-up code, used or not.
+func (s *Service) DeleteSignupCode(id string) error {
+	res, err := s.st.DB.Exec(`DELETE FROM signup_codes WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		err = ErrNotFound
+	}
+	return err
+}

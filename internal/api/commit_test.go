@@ -250,6 +250,10 @@ func TestCORSAllowsAppOrigins(t *testing.T) {
 	if res.StatusCode != 204 || res.Header.Get("Access-Control-Allow-Origin") != "*" || !strings.Contains(strings.ToLower(res.Header.Get("Access-Control-Allow-Headers")), "authorization") {
 		t.Fatalf("preflight: %d %v", res.StatusCode, res.Header)
 	}
+	// The admin routes use PATCH.
+	if !strings.Contains(res.Header.Get("Access-Control-Allow-Methods"), "PATCH") {
+		t.Fatalf("preflight methods: %v", res.Header)
+	}
 	r, _ := http.Get(s.URL + "/api/v1/health")
 	if r.Header.Get("Access-Control-Allow-Origin") != "*" {
 		t.Fatal(fmt.Sprint("no CORS header on GET: ", r.Header))

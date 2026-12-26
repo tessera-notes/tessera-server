@@ -20,6 +20,10 @@ import (
 )
 
 func main() {
+	// With no arguments it serves; otherwise it runs an admin command.
+	if len(os.Args) > 1 {
+		os.Exit(runCLI(os.Args[1:], os.Stdout, os.Stderr))
+	}
 	log := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	if err := run(log); err != nil {
 		log.Error("server stopped", "err", err)
