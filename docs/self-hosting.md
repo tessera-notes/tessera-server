@@ -49,6 +49,17 @@ Set the choice in `.env` with the `COMPOSE_FILE` line, so that plain `docker com
 ### (a) Your own domain, with Caddy
 
 1. Create a DNS record (A, and AAAA if you have IPv6) for a name such as `sync.example.com` pointing at the machine.
+
+   An AAAA record needs IPv6 in Docker too: without it, all IPv6 visitors look like one address to the server and share one limit on failed logins, so one attacker could lock the others out. Docker 27 and newer (`docker version`) need no extra setup. On older versions, put this in `/etc/docker/daemon.json` (add to what is there) and run `sudo systemctl restart docker`, which also restarts your other containers:
+   ```json
+   {
+     "ipv6": true,
+     "fixed-cidr-v6": "fd00:d0c:1::/64",
+     "ip6tables": true,
+     "experimental": true
+   }
+   ```
+   If you cannot enable it, leave out the AAAA record.
 2. Open ports 80 and 443 in the firewall (and your provider's firewall, if it has one).
 3. In `.env`:
    ```
@@ -152,7 +163,13 @@ Look for the line `Setup code: XXXX-XXXX-XXXX`.
 
 Then, in the Tessera app, open Settings, Sync, choose **Create account**, enter your server's address, your email, a password and the setup code. This first account is the **admin**. Write down the 24 recovery words the app shows you.
 
-Do this soon after starting the server, while you still have the log: the code is printed only once, and recreating the container (for example when upgrading) discards old logs. If you lose it **before any account exists**, the server is still empty, so you can start over with `docker compose down -v` (this deletes all server data) and `docker compose up -d`.
+Do this soon after starting the server, while you still have the log: the code is printed only once, and recreating the container (for example when upgrading) discards old logs. If you lose it **before any account exists**, the server is still empty, so you can start over by deleting the server's data volume (this deletes all server data, but keeps Caddy's certificates and the Tailscale login):
+
+```sh
+docker compose down
+docker volume rm tessera_data
+docker compose up -d
+```
 
 ## Letting friends in
 
@@ -264,9 +281,11 @@ git pull && docker compose up -d --build
 
 If the build says the Go version is too old, run `docker compose build --pull` and try again.
 
+The Tailscale image is pinned to one version in `compose.tailscale.yml`, so it changes only when that line does. `git pull` brings the newer version when the project moves to one.
+
 ## Good to know
 
-- **Stopping:** `docker compose down` stops everything and keeps your data. Adding `-v` deletes all of it.
+- **Stopping:** `docker compose down` stops everything and keeps your data. Adding `-v` deletes all of it, including Caddy's certificates and the Tailscale login.
 - **Switching recipes:** run `docker compose down`, change `COMPOSE_FILE`, then `docker compose up -d --build`. The server's data stays.
 - **Is it up?** Open `https://your-address/api/v1/health` in a browser.
 - **Metrics:** off by default. If you set `TESSERA_METRICS`, **never publish that port**: it has no password. Keep it on the Docker network or on a private interface.

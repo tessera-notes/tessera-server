@@ -15,7 +15,7 @@ services:
       TESSERA_PUBLIC_URL: ${TESSERA_PUBLIC_URL:-}
       # Caddy, on this network, is believed about the client's address, so
       # that rate limits are per person and not shared by everyone.
-      TESSERA_TRUSTED_PROXIES: ${TESSERA_NET:-10.213.84}.0/24
+      TESSERA_TRUSTED_PROXIES: ${TESSERA_NET:-10.213.84}.0/24,fd7a:7e55:aa00::/64
     volumes:
       - data:/data
 
@@ -37,9 +37,13 @@ services:
 
 networks:
   default:
+    # Without IPv6 here, every IPv6 visitor would appear to come from one
+    # address and share one rate limit.
+    enable_ipv6: true
     ipam:
       config:
         - subnet: ${TESSERA_NET:-10.213.84}.0/24
+        - subnet: fd7a:7e55:aa00::/64
 
 volumes:
   data:
