@@ -50,7 +50,7 @@ func (s *Server) routeInvites() {
 	}))
 	s.mux.HandleFunc("POST /api/v1/invites/{id}/accept", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
 		var in vaults.AcceptInput
-		if !readJSON(w, r, &in) {
+		if !readJSONUpTo(w, r, &in, 1<<20) {
 			return
 		}
 		vaultID, head, err := s.vaults.AcceptInvite(r.Context(), session(r).UserID, r.PathValue("id"), in)

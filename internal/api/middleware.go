@@ -82,13 +82,14 @@ func (s *Server) trustedProxy(ip netip.Addr) bool {
 }
 
 // blobTimeout is how long a blob of size bytes may take to transfer: a
-// minute and a second for every 256 KiB. A size that is unknown or over max
+// minute and a second for every 64 KiB, the slowest speed the client waits
+// for. A size that is unknown or over max
 // counts as max.
 func blobTimeout(size, max int64) time.Duration {
 	if size < 0 || size > max {
 		size = max
 	}
-	const chunk = 256 << 10
+	const chunk = 64 << 10
 	return time.Minute + time.Duration((size+chunk-1)/chunk)*time.Second
 }
 

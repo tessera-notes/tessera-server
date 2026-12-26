@@ -47,7 +47,7 @@ func (s *Server) routeSharing() {
 			Signature string            `json:"signature"`
 			Envelopes []vaults.Envelope `json:"envelopes"`
 		}
-		if !readJSON(w, r, &in) {
+		if !readJSONUpTo(w, r, &in, 1<<20) {
 			return
 		}
 		if err := s.vaults.PutGrant(r.Context(), r.PathValue("id"), session(r).UserID, in.UserID, in.Record, in.Signature, in.Envelopes); err != nil {

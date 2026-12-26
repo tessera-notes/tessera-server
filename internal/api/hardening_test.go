@@ -36,6 +36,20 @@ func TestJSONBodyLimitKeepsLargerCaps(t *testing.T) {
 			t.Fatalf("%s: %d %s", path, r.status, r.raw)
 		}
 	}
+	if r := s.do("POST", "/invites/"+b64(16)+"/accept", a.token, map[string]any{"pad": pad}); r.status == 413 {
+		t.Fatalf("accept: %d %s", r.status, r.raw)
+	}
+	// A grant carries an envelope per key epoch: just over 64 KiB of them.
+	b := s.signup("b@example.com")
+	s.addMember(a, v, 2, b, "editor")
+	epochs := make([]int, 520)
+	for i := range epochs {
+		epochs[i] = 1
+	}
+	if n := len(epochs) * len(`{"epoch":1,"sealed":""},`+b64(80)); n <= 64<<10 || n > 72<<10 {
+		t.Fatalf("grant of %d bytes is not just over 64 KiB", n)
+	}
+	s.putGrant(a, v, b.userID, epochs...)
 	// The sealed keys of an invite have their own 64 KiB cap.
 	in := map[string]any{"id": b64(16), "role": "editor", "expiresAt": time.Now().Add(time.Hour).UnixMilli(), "sealedKeys": b64(48 << 10)}
 	if r := s.do("POST", "/vaults/"+v+"/invites", a.token, in); r.status != 204 {
@@ -226,13 +240,13 @@ func TestBlobDownloadOutlivesWriteTimeout(t *testing.T) {
 
 func TestBlobTimeout(t *testing.T) {
 	for size, want := range map[int64]time.Duration{
-		0:           60 * time.Second,
-		1:           61 * time.Second,
-		256 << 10:   61 * time.Second,
-		256<<10 + 1: 62 * time.Second,
-		200 << 20:   860 * time.Second,
-		-1:          860 * time.Second,
-		1000 << 20:  860 * time.Second,
+		0:          60 * time.Second,
+		1:          61 * time.Second,
+		64 << 10:   61 * time.Second,
+		64<<10 + 1: 62 * time.Second,
+		200 << 20:  3260 * time.Second,
+		-1:         3260 * time.Second,
+		1000 << 20: 3260 * time.Second,
 	} {
 		if got := blobTimeout(size, 200<<20); got != want {
 			t.Errorf("blobTimeout(%d) = %v, want %v", size, got, want)
