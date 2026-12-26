@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"strings"
 	"testing"
@@ -18,6 +19,22 @@ func keysOf(userID string) (box, sign string) {
 	b := sha256.Sum256([]byte("box-" + userID))
 	g := sha256.Sum256([]byte("sign-" + userID))
 	return base64.RawURLEncoding.EncodeToString(b[:]), base64.RawURLEncoding.EncodeToString(g[:])
+}
+
+// acceptSig is the acceptance signature acceptInvite sends for a user.
+func acceptSig(userID string) string {
+	h := sha512.Sum512([]byte("accept-" + userID))
+	return base64.RawURLEncoding.EncodeToString(h[:])
+}
+
+// addWithNext is the add record for a user who accepted inviteID with the
+// commitment next through acceptInvite, embedding that acceptance.
+func addWithNext(vault string, version int, userID, role, inviteID, next string) map[string]any {
+	rec := memRecord(vault, version, "add", userID, role)
+	box, sign := keysOf(userID)
+	rec["nextSignHash"] = next
+	rec["acceptance"] = acceptance(vault, userID, inviteID, box, sign, next, acceptSig(userID))
+	return rec
 }
 
 func inDays(d int) int64 { return time.Now().Add(time.Duration(d) * 24 * time.Hour).UnixMilli() }
@@ -37,13 +54,17 @@ func (s *testServer) mustInvite(a account, vault, role string) string {
 }
 
 // acceptInvite accepts with the user's fixed keys and registered next-key
-// commitment.
+// commitment, with an acceptance signature when there is one.
 func (s *testServer) acceptInvite(b account, id string) resp {
 	s.t.Helper()
 	box, sign := keysOf(b.userID)
-	return s.do("POST", "/invites/"+id+"/accept", b.token, map[string]any{
+	body := map[string]any{
 		"boxPublic": box, "signPublic": sign, "mac": b64(32), "nextSignHash": s.registered(b).next,
-		"envelopes": []map[string]any{{"epoch": 1, "sealed": b64(80)}}})
+		"envelopes": []map[string]any{{"epoch": 1, "sealed": b64(80)}}}
+	if body["nextSignHash"] != "" {
+		body["acceptanceSignature"] = acceptSig(b.userID)
+	}
+	return s.do("POST", "/invites/"+id+"/accept", b.token, body)
 }
 
 // addMember takes a user from invite to active member.
@@ -484,6 +505,16 @@ func TestAcceptPublishesNotice(t *testing.T) {
 	}
 }
 
+// acceptance is the invitee's signed acceptance as an add record embeds it.
+func acceptance(vault, userID, inviteID, box, sign, next, sig string) map[string]any {
+	return map[string]any{
+		"record": map[string]any{
+			"vaultId": vault, "userId": userID, "inviteId": inviteID, "boxPublic": box, "signPublic": sign, "nextSignHash": next,
+		},
+		"signature": sig,
+	}
+}
+
 func TestAddBindsAcceptedNext(t *testing.T) {
 	s := newTestServer(t)
 	a := s.signup("a@example.com")
@@ -491,9 +522,10 @@ func TestAddBindsAcceptedNext(t *testing.T) {
 	c := s.signup("c@example.com")
 	v := s.createVault(a)
 	box, sign := keysOf(b.userID)
+	sig := b64(64)
 	accept := func(u account, id, next string) resp {
 		return s.do("POST", "/invites/"+id+"/accept", u.token, map[string]any{
-			"boxPublic": box, "signPublic": sign, "mac": b64(32), "nextSignHash": next,
+			"boxPublic": box, "signPublic": sign, "mac": b64(32), "nextSignHash": next, "acceptanceSignature": sig,
 			"envelopes": []map[string]any{{"epoch": 1, "sealed": b64(80)}}})
 	}
 	id := s.mustInvite(a, v, "editor")
@@ -510,13 +542,14 @@ func TestAddBindsAcceptedNext(t *testing.T) {
 	}
 	var l []map[string]any
 	jsonUnmarshal(s.do("GET", "/vaults/"+v+"/invites", a.token, nil).raw, &l)
-	if acc := l[0]["accepted"].(map[string]any); acc["nextSignHash"] != nb {
+	if acc := l[0]["accepted"].(map[string]any); acc["nextSignHash"] != nb || acc["acceptanceSignature"] != sig {
 		t.Fatalf("listed: %v", acc)
 	}
 	add := func(next any) resp {
 		rec := memRecord(v, 2, "add", b.userID, "editor")
 		if next != nil {
 			rec["nextSignHash"] = next
+			rec["acceptance"] = acceptance(v, b.userID, id, box, sign, next.(string), sig)
 		}
 		return s.postRecord(a, v, rec)
 	}
@@ -529,6 +562,85 @@ func TestAddBindsAcceptedNext(t *testing.T) {
 	if r := add(nb); r.status != 204 {
 		t.Fatalf("add: %d %s", r.status, r.raw)
 	}
+}
+
+// An invitee with a next key signs its acceptance; the add that commits the
+// key must embed that acceptance unchanged, so that no owner can plant a
+// commitment of its own.
+func TestAddNeedsTheSignedAcceptance(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("a@example.com")
+	b, nb := s.signupNext("b@example.com")
+	c := s.signup("c@example.com")
+	v := s.createVault(a)
+	box, sign := keysOf(b.userID)
+	sig := b64(64)
+	body := func(next string) map[string]any {
+		return map[string]any{"boxPublic": box, "signPublic": sign, "mac": b64(32), "nextSignHash": next,
+			"envelopes": []map[string]any{{"epoch": 1, "sealed": b64(80)}}}
+	}
+	id := s.mustInvite(a, v, "editor")
+	for name, value := range map[string]any{"missing": nil, "short": b64(32), "not b64u": "!"} {
+		m := body(nb)
+		if value != nil {
+			m["acceptanceSignature"] = value
+		}
+		if r := s.do("POST", "/invites/"+id+"/accept", b.token, m); r.status != 400 || r.body["error"] != "bad_request" {
+			t.Fatalf("accept with a %s acceptance signature: %d %s", name, r.status, r.raw)
+		}
+	}
+	m := body(nb)
+	m["acceptanceSignature"] = sig
+	if r := s.do("POST", "/invites/"+id+"/accept", b.token, m); r.status != 204 {
+		t.Fatalf("accept: %d %s", r.status, r.raw)
+	}
+
+	good := func() map[string]any { return acceptance(v, b.userID, id, box, sign, nb, sig) }
+	for name, mut := range map[string]func(map[string]any){
+		"no acceptance":   func(acc map[string]any) { delete(acc, "record"); delete(acc, "signature") },
+		"other vault":     func(acc map[string]any) { acc["record"].(map[string]any)["vaultId"] = b64(16) },
+		"other user":      func(acc map[string]any) { acc["record"].(map[string]any)["userId"] = c.userID },
+		"other invite":    func(acc map[string]any) { acc["record"].(map[string]any)["inviteId"] = b64(16) },
+		"other box":       func(acc map[string]any) { acc["record"].(map[string]any)["boxPublic"] = b64(32) },
+		"other sign":      func(acc map[string]any) { acc["record"].(map[string]any)["signPublic"] = b64(32) },
+		"other next":      func(acc map[string]any) { acc["record"].(map[string]any)["nextSignHash"] = b64(32) },
+		"other signature": func(acc map[string]any) { acc["signature"] = b64(64) },
+	} {
+		rec := memRecord(v, 2, "add", b.userID, "editor")
+		rec["nextSignHash"] = nb
+		acc := good()
+		mut(acc)
+		if len(acc) > 0 {
+			rec["acceptance"] = acc
+		}
+		if r := s.postRecord(a, v, rec); r.status != 400 || r.body["error"] != "bad_request" {
+			t.Fatalf("add with %s: %d %s", name, r.status, r.raw)
+		}
+	}
+	rec := memRecord(v, 2, "add", b.userID, "editor")
+	rec["nextSignHash"] = nb
+	rec["acceptance"] = good()
+	if r := s.postRecord(a, v, rec); r.status != 204 {
+		t.Fatalf("add with the acceptance: %d %s", r.status, r.raw)
+	}
+
+	// Without a commitment there is nothing to sign, and nothing to embed.
+	cbox, csign := keysOf(c.userID)
+	cid := s.mustInvite(a, v, "reader")
+	m = body("")
+	m["boxPublic"], m["signPublic"], m["acceptanceSignature"] = cbox, csign, sig
+	if r := s.do("POST", "/invites/"+cid+"/accept", c.token, m); r.status != 400 {
+		t.Fatalf("an acceptance signature without a commitment: %d %s", r.status, r.raw)
+	}
+	if r := s.acceptInvite(c, cid); r.status != 204 {
+		t.Fatalf("accept without a commitment: %d %s", r.status, r.raw)
+	}
+	rec = memRecord(v, 3, "add", c.userID, "reader")
+	rec["acceptance"] = acceptance(v, c.userID, cid, cbox, csign, "", sig)
+	if r := s.postRecord(a, v, rec); r.status != 400 {
+		t.Fatalf("an acceptance without a commitment: %d %s", r.status, r.raw)
+	}
+	s.mustMembership(a, v, 3, "add", c.userID, "reader")
 }
 
 // The add binds the commitment the invitee sent on accept. One registered

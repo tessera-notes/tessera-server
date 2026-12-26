@@ -526,12 +526,11 @@ func TestCommitNextOnce(t *testing.T) {
 	d := s.signup("d@example.com")
 	v := s.createVault(a)
 	s.addMember(a, v, 2, b, "editor")
-	if r := s.acceptInvite(c, s.mustInvite(a, v, "reader")); r.status != 204 {
+	cid := s.mustInvite(a, v, "reader")
+	if r := s.acceptInvite(c, cid); r.status != 204 {
 		t.Fatalf("accept c: %d %s", r.status, r.raw)
 	}
-	add := memRecord(v, 3, "add", c.userID, "reader")
-	add["nextSignHash"] = nc
-	if r := s.postRecord(a, v, add); r.status != 204 {
+	if r := s.postRecord(a, v, addWithNext(v, 3, c.userID, "reader", cid, nc)); r.status != 204 {
 		t.Fatalf("add c: %d %s", r.status, r.raw)
 	}
 	s.addMember(a, v, 4, d, "reader")

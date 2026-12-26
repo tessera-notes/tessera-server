@@ -64,6 +64,9 @@ type memberRecord struct {
 	// Request is the member's key-change request, carried by rekey and
 	// commit-next records.
 	Request *Signed `json:"request"`
+	// Acceptance is the invitee's signed acceptance, carried by an add
+	// that commits a next key.
+	Acceptance *Signed `json:"acceptance"`
 }
 
 // registeredKeys reads, inside tx, the account keys a user registered with
@@ -123,9 +126,10 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 		}
 		// The member row exists only because an invite was accepted. The
 		// keys, role and commitment must be those from that invite; the
-		// commitment was bound to the registered one on accept.
-		var inviteRole, box, sign, next string
-		err = tx.QueryRow(`SELECT role, accepted_box, accepted_sign, accepted_next FROM invites WHERE vault_id = ? AND accepted_user = ? AND status = 'accepted'`, vaultID, m.UserID).Scan(&inviteRole, &box, &sign, &next)
+		// commitment was bound to the registered one on accept, and the add
+		// that commits it embeds the invitee's signed acceptance as sent.
+		var inviteID, inviteRole, box, sign, next, acceptSig string
+		err = tx.QueryRow(`SELECT id, role, accepted_box, accepted_sign, accepted_next, accepted_sig FROM invites WHERE vault_id = ? AND accepted_user = ? AND status = 'accepted'`, vaultID, m.UserID).Scan(&inviteID, &inviteRole, &box, &sign, &next, &acceptSig)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrBadRequest
 		}
@@ -133,6 +137,10 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 			return err
 		}
 		if m.Role != inviteRole || m.BoxPublic != box || m.SignPublic != sign || m.NextSignHash != next {
+			return ErrBadRequest
+		}
+		if next == "" && m.Acceptance != nil ||
+			next != "" && (m.Acceptance == nil || m.Acceptance.Signature != acceptSig || !sameAcceptance(m.Acceptance.Record, vaultID, inviteID, m)) {
 			return ErrBadRequest
 		}
 		if _, err = tx.Exec(`UPDATE members SET role = ?, status = 'active' WHERE vault_id = ? AND user_id = ?`, m.Role, vaultID, m.UserID); err != nil {
@@ -234,6 +242,22 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 		return err
 	}
 	return tx.Commit()
+}
+
+// sameAcceptance reports whether an embedded acceptance names this vault,
+// invite and add record: its member, keys and commitment. The server does
+// not verify the signature (clients do).
+func sameAcceptance(record json.RawMessage, vaultID, inviteID string, m memberRecord) bool {
+	var a struct {
+		VaultID      string `json:"vaultId"`
+		UserID       string `json:"userId"`
+		InviteID     string `json:"inviteId"`
+		BoxPublic    string `json:"boxPublic"`
+		SignPublic   string `json:"signPublic"`
+		NextSignHash string `json:"nextSignHash"`
+	}
+	return json.Unmarshal(record, &a) == nil && a.VaultID == vaultID && a.UserID == m.UserID && a.InviteID == inviteID &&
+		a.BoxPublic == m.BoxPublic && a.SignPublic == m.SignPublic && a.NextSignHash == m.NextSignHash
 }
 
 // oldSignKey is the sign key a key-change request says it is made for.
