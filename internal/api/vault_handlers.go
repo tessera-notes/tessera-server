@@ -30,6 +30,8 @@ func vaultErr(err error) error {
 		return errExpired
 	case errors.Is(err, vaults.ErrTooLarge):
 		return errTooLarge
+	case errors.Is(err, vaults.ErrQuotaExceeded):
+		return errQuotaExceeded
 	}
 	return err
 }
@@ -64,7 +66,7 @@ func (s *Server) routeVaults() {
 	}))
 	s.mux.HandleFunc("PUT /api/v1/vaults/{id}/blobs/{blob}", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
 		s.blobDeadlines(w, r.ContentLength)
-		size, err := s.vaults.PutBlob(r.PathValue("id"), session(r).UserID, r.PathValue("blob"), r.Body)
+		size, err := s.vaults.PutBlob(r.PathValue("id"), session(r).UserID, r.PathValue("blob"), r.Body, r.ContentLength)
 		if err != nil {
 			s.fail(w, vaultErr(err))
 			return

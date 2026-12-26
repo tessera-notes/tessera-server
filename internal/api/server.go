@@ -40,7 +40,7 @@ func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
 	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), log: slog.Default(), wsAuthTimeout: 10 * time.Second}
 	s.admin = admin.New(st, admin.Env{SignupMode: cfg.SignupMode, DefaultQuotaMB: cfg.DefaultQuotaMB})
 	s.auth = auth.New(st, s.admin.SignupMode)
-	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20)
+	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20, s.admin.DefaultQuotaMB)
 	s.hub = ws.NewHub()
 	s.routeAuth()
 	s.routeVaults()

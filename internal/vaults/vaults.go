@@ -23,6 +23,8 @@ var (
 	ErrBadRequest = errors.New("bad_request")
 	ErrForbidden  = errors.New("forbidden")
 	ErrTooLarge   = errors.New("too_large")
+	// ErrQuotaExceeded: the blob would take the vault owner over quota.
+	ErrQuotaExceeded = errors.New("quota_exceeded")
 )
 
 // Signed is a record with its signature.
@@ -45,13 +47,16 @@ type Service struct {
 	st      *store.Store
 	blobs   blobs.Store
 	maxBlob int64
+	// defaultQuotaMB is the quota of owners without their own.
+	defaultQuotaMB func() (int64, error)
 	// betweenKeyReads, when set by a test, runs in the middle of Keys.
 	betweenKeyReads func()
 }
 
-// New creates the service; maxBlob is the per-file limit in bytes.
-func New(st *store.Store, b blobs.Store, maxBlob int64) *Service {
-	return &Service{st: st, blobs: b, maxBlob: maxBlob}
+// New creates the service; maxBlob is the per-file limit in bytes and
+// defaultQuotaMB gives the default storage quota, 0 meaning unlimited.
+func New(st *store.Store, b blobs.Store, maxBlob int64, defaultQuotaMB func() (int64, error)) *Service {
+	return &Service{st: st, blobs: b, maxBlob: maxBlob, defaultQuotaMB: defaultQuotaMB}
 }
 
 func isB64(s string, n int) bool {
@@ -305,8 +310,9 @@ func eachRow(tx *sql.Tx, fn func(*sql.Rows) error, query string, args ...any) er
 	return rows.Err()
 }
 
-// PutBlob stores an encrypted blob for a writing member.
-func (s *Service) PutBlob(vaultID, userID, blobID string, r io.Reader) (int64, error) {
+// PutBlob stores an encrypted blob for a writing member. length is the
+// declared size of r, or -1 when unknown.
+func (s *Service) PutBlob(vaultID, userID, blobID string, r io.Reader, length int64) (int64, error) {
 	role, status, err := s.Access(vaultID, userID)
 	if err != nil {
 		return 0, err
@@ -324,6 +330,19 @@ func (s *Service) PutBlob(vaultID, userID, blobID string, r io.Reader) (int64, e
 	if n > 0 {
 		return 0, ErrExists
 	}
+	def, err := s.defaultQuotaMB()
+	if err != nil {
+		return 0, err
+	}
+	// Refuse what cannot fit before writing it. A length over the per-file
+	// limit is left to Put, so that it is answered as too large.
+	started, err := vaultQuota(s.st.DB, vaultID, def)
+	if err != nil {
+		return 0, err
+	}
+	if length <= s.maxBlob && !started.fits(max(length, 0)) {
+		return 0, ErrQuotaExceeded
+	}
 	size, err := s.blobs.Put(vaultID, blobID, r, s.maxBlob)
 	switch {
 	case errors.Is(err, blobs.ErrTooLarge):
@@ -333,8 +352,9 @@ func (s *Service) PutBlob(vaultID, userID, blobID string, r io.Reader) (int64, e
 	case err != nil:
 		return 0, err
 	}
-	// The upload took time; check again that the caller may still write.
-	if err := s.recordBlob(vaultID, userID, blobID, size); err != nil {
+	// The upload took time; check again that the caller may still write and
+	// that the blob still fits.
+	if err := s.recordBlob(vaultID, userID, blobID, size, def, started); err != nil {
 		_ = s.blobs.Delete(vaultID, blobID)
 		return 0, err
 	}
@@ -356,7 +376,36 @@ func (s *Service) OpenBlob(vaultID, userID, blobID string) (io.ReadCloser, error
 	return rc, err
 }
 
-func (s *Service) recordBlob(vaultID, userID, blobID string, size int64) error {
+// quota is the storage quota of a vault's owner, which applies whoever
+// uploads.
+type quota struct {
+	owner string
+	// owned is the owner's bytes, mb the effective quota, 0 unlimited.
+	owned, mb int64
+}
+
+func (q quota) fits(size int64) bool { return q.mb == 0 || q.owned+size <= q.mb<<20 }
+
+// vaultQuota reads the quota of the vault's owner from a database or a
+// transaction.
+func vaultQuota(db interface {
+	QueryRow(string, ...any) *sql.Row
+}, vaultID string, defaultQuotaMB int64) (quota, error) {
+	var q quota
+	var own sql.NullInt64
+	err := db.QueryRow(`SELECT u.id, u.owned_bytes, u.quota_mb FROM vaults v JOIN users u ON u.id = v.owner_id WHERE v.id = ?`, vaultID).Scan(&q.owner, &q.owned, &own)
+	q.mb = defaultQuotaMB
+	if own.Valid {
+		q.mb = own.Int64
+	}
+	return q, err
+}
+
+// recordBlob records a stored blob and counts it against the vault's owner.
+// The room left is checked again in the same transaction, so uploads racing
+// each other cannot together exceed the quota. A quota lowered since the
+// upload started does not cut it off.
+func (s *Service) recordBlob(vaultID, userID, blobID string, size, defaultQuotaMB int64, started quota) error {
 	tx, err := s.st.DB.BeginTx(context.Background(), nil)
 	if err != nil {
 		return err
@@ -367,7 +416,20 @@ func (s *Service) recordBlob(vaultID, userID, blobID string, size int64) error {
 	} else if !ok {
 		return ErrForbidden
 	}
+	now, err := vaultQuota(tx, vaultID, defaultQuotaMB)
+	if err != nil {
+		return err
+	}
+	if now.owner == started.owner && now.mb != 0 && (started.mb == 0 || started.mb > now.mb) {
+		now.mb = started.mb
+	}
+	if !now.fits(size) {
+		return ErrQuotaExceeded
+	}
 	if _, err := tx.Exec(`INSERT INTO blobs (vault_id, id, size, created) VALUES (?,?,?,?)`, vaultID, blobID, size, store.Now()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE users SET owned_bytes = owned_bytes + ? WHERE id = (SELECT owner_id FROM vaults WHERE id = ?)`, size, vaultID); err != nil {
 		return err
 	}
 	return tx.Commit()

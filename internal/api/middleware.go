@@ -153,6 +153,8 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "bad_request")
 	case errors.Is(err, errTooLarge):
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large")
+	case errors.Is(err, errQuotaExceeded):
+		writeError(w, http.StatusRequestEntityTooLarge, err.Error())
 	default:
 		s.log.Error("request failed", "err", err)
 		writeError(w, http.StatusInternalServerError, "internal")
@@ -169,4 +171,5 @@ var (
 	errAlreadyMember = errors.New("already_member")
 	errUsed          = errors.New("used")
 	errExpired       = errors.New("expired")
+	errQuotaExceeded = errors.New("quota_exceeded")
 )

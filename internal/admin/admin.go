@@ -112,6 +112,20 @@ func (s *Service) SignupMode() string {
 	return set.SignupMode.Value
 }
 
+// DefaultQuotaMB is the quota in effect for accounts without their own, 0
+// meaning unlimited.
+func (s *Service) DefaultQuotaMB() (int64, error) {
+	set, err := s.Settings()
+	return set.DefaultQuotaMB.Value, err
+}
+
+// RecountOwned recomputes every account's owned bytes from the blobs of the
+// vaults it owns, to correct any drift of the running counters.
+func RecountOwned(tx *sql.Tx) error {
+	_, err := tx.Exec(`UPDATE users SET owned_bytes = (SELECT COALESCE(SUM(b.size), 0) FROM blobs b JOIN vaults v ON v.id = b.vault_id WHERE v.owner_id = users.id)`)
+	return err
+}
+
 // Optional is a JSON field that may be missing, null or a value.
 type Optional[T any] struct {
 	Set   bool
