@@ -76,6 +76,36 @@ func (s *Server) routeAuth() {
 		}
 		writeJSON(w, 200, res)
 	})
+	s.mux.HandleFunc("POST /api/v1/auth/recover/start", func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Email        string `json:"email"`
+			RecoveryAuth string `json:"recoveryAuth"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		res, err := s.auth.RecoverStart(r.Context(), s.clientIP(r), in.Email, in.RecoveryAuth)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, 200, res)
+	})
+	s.mux.HandleFunc("POST /api/v1/auth/recover/finish", func(w http.ResponseWriter, r *http.Request) {
+		var in auth.RecoverFinishInput
+		if !readJSON(w, r, &in) {
+			return
+		}
+		userID, err := s.auth.RecoverFinish(r.Context(), in)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		// The sessions are gone; their sockets close now rather than at
+		// their next session check.
+		s.hub.DropUser(userID)
+		w.WriteHeader(http.StatusNoContent)
+	})
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
 		if err := s.auth.Logout(session(r)); err != nil {
 			s.fail(w, err)

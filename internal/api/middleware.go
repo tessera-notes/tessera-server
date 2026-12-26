@@ -143,7 +143,7 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, errExpired):
 		writeError(w, http.StatusGone, err.Error())
-	case errors.Is(err, auth.ErrBadCredentials), errors.Is(err, auth.ErrRevoked):
+	case errors.Is(err, auth.ErrBadCredentials), errors.Is(err, auth.ErrRevoked), errors.Is(err, auth.ErrBadResetToken):
 		writeError(w, http.StatusUnauthorized, err.Error())
 	case errors.Is(err, auth.ErrRateLimited):
 		writeError(w, http.StatusTooManyRequests, err.Error())

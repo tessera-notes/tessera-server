@@ -702,10 +702,196 @@ func (s *Service) ReplaceKeys(ctx context.Context, sess Session, in KeysInput) e
 			return err
 		}
 	}
+	// A reset started with the old recovery words would store blobs of the
+	// old keys.
+	if _, err := tx.Exec(`DELETE FROM reset_tokens WHERE user_id = ?`, sess.UserID); err != nil {
+		return err
+	}
 	if err := signOutOthers(tx, sess); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// ResetTokenTTL is how long a password reset token stays valid.
+const ResetTokenTTL = 10 * time.Minute
+
+// RecoverStartResult carries what the client needs to open its keys with
+// the recovery key, and the token that lets it finish the reset.
+type RecoverStartResult struct {
+	ResetToken              string `json:"resetToken"`
+	Kdf                     KDF    `json:"kdf"`
+	EncPrivateRecovery      string `json:"encPrivateRecovery"`
+	EncNextKeyRecovery      string `json:"encNextKeyRecovery"`
+	EncPreviousKeysRecovery string `json:"encPreviousKeysRecovery"`
+}
+
+// RecoverStart checks recoveryAuth under the login rate limits and issues a
+// single-use reset token. Wrong words and unknown emails fail alike after
+// the same Argon2id run; a disabled account says so only to the right words.
+func (s *Service) RecoverStart(ctx context.Context, ip, email, recoveryAuthB64 string) (RecoverStartResult, error) {
+	email = normEmail(email)
+	recovery, err := base64.RawURLEncoding.DecodeString(recoveryAuthB64)
+	if err != nil {
+		recovery = nil
+	}
+	var userID, hash string
+	err = s.st.DB.QueryRow(`SELECT id, recovery_auth_hash FROM users WHERE email = ?`, email).Scan(&userID, &hash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return RecoverStartResult{}, err
+	}
+	// An unknown email verifies against "", which costs the same Argon2id run.
+	if err := s.verify(ip, email, recovery, hash); err != nil {
+		return RecoverStartResult{}, err
+	}
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return RecoverStartResult{}, err
+	}
+	defer tx.Rollback()
+	var res RecoverStartResult
+	var current, params string
+	var disabled bool
+	if err := tx.QueryRow(`SELECT recovery_auth_hash, disabled, kdf_params, enc_private_recovery, enc_next_key_recovery, enc_previous_keys_recovery FROM users WHERE id = ?`, userID).
+		Scan(&current, &disabled, &params, &res.EncPrivateRecovery, &res.EncNextKeyRecovery, &res.EncPreviousKeysRecovery); err != nil {
+		return RecoverStartResult{}, err
+	}
+	if current != hash {
+		// A key replacement gave the account new words meanwhile.
+		return RecoverStartResult{}, ErrBadCredentials
+	}
+	if disabled {
+		return RecoverStartResult{}, ErrAccountDisabled
+	}
+	if err := json.Unmarshal([]byte(params), &res.Kdf); err != nil {
+		return RecoverStartResult{}, err
+	}
+	now := store.Now()
+	// One live token per account; expired ones of anyone go too.
+	if _, err := tx.Exec(`DELETE FROM reset_tokens WHERE user_id = ? OR expires_at <= ?`, userID, now); err != nil {
+		return RecoverStartResult{}, err
+	}
+	res.ResetToken = ids.Random(32)
+	if _, err := tx.Exec(`INSERT INTO reset_tokens (token_hash, user_id, expires_at) VALUES (?,?,?)`,
+		secret.TokenHash(res.ResetToken), userID, now+ResetTokenTTL.Milliseconds()); err != nil {
+		return RecoverStartResult{}, err
+	}
+	return res, tx.Commit()
+}
+
+// RecoverFinishInput sets a new password after RecoverStart. EncNextKey and
+// EncPreviousKeys are the account's next key and previous keys rewrapped
+// under the new password, each required exactly when the account has one.
+// An account without a recovery copy of its next key cannot rewrap the old
+// one, so it sends a fresh next key instead: NextSignHash, EncNextKey and
+// EncNextKeyRecovery together.
+type RecoverFinishInput struct {
+	ResetToken         string `json:"resetToken"`
+	NewKdfSalt         string `json:"newKdfSalt"`
+	NewAuthKey         string `json:"newAuthKey"`
+	EncPrivateMaster   string `json:"encPrivateMaster"`
+	EncNextKey         string `json:"encNextKey"`
+	EncPreviousKeys    string `json:"encPreviousKeys"`
+	NextSignHash       string `json:"nextSignHash"`
+	EncNextKeyRecovery string `json:"encNextKeyRecovery"`
+}
+
+// ErrBadResetToken: the reset token is unknown, used or expired.
+var ErrBadResetToken = errors.New("bad_reset_token")
+
+// RecoverFinish spends the reset token, replaces the password and the
+// password-wrapped keys, and deletes every session and device of the
+// account, whose id it returns. The recovery-wrapped keys stay, except that
+// a fresh next key brings its own recovery copy.
+func (s *Service) RecoverFinish(ctx context.Context, in RecoverFinishInput) (string, error) {
+	switch {
+	case in.ResetToken == "" || len(in.ResetToken) > 100:
+		return "", ErrBadResetToken
+	case !decodeLen(in.NewKdfSalt, 16):
+		return "", ValidationError{"newKdfSalt"}
+	case !decodeLen(in.NewAuthKey, 32):
+		return "", ValidationError{"newAuthKey"}
+	case !decodeLen(in.EncPrivateMaster, 0):
+		return "", ValidationError{"encPrivateMaster"}
+	case in.EncNextKey != "" && !decodeLen(in.EncNextKey, 0):
+		return "", ValidationError{"encNextKey"}
+	case in.EncPreviousKeys != "" && !decodeLen(in.EncPreviousKeys, 0):
+		return "", ValidationError{"encPreviousKeys"}
+	}
+	freshNext := in.NextSignHash != "" || in.EncNextKeyRecovery != ""
+	if freshNext && (!decodeLen(in.NextSignHash, 32) || !decodeLen(in.EncNextKey, 0) || !decodeLen(in.EncNextKeyRecovery, 0)) {
+		return "", ValidationError{"nextKey"}
+	}
+	tokenHash := secret.TokenHash(in.ResetToken)
+	// Checked before the slow hash, so that guessing tokens costs nothing.
+	var live int
+	if err := s.st.DB.QueryRow(`SELECT COUNT(*) FROM reset_tokens WHERE token_hash = ? AND expires_at > ?`, tokenHash, store.Now()).Scan(&live); err != nil {
+		return "", err
+	}
+	if live == 0 {
+		return "", ErrBadResetToken
+	}
+	newKey, _ := base64.RawURLEncoding.DecodeString(in.NewAuthKey)
+	newHash := secret.Hash(newKey)
+
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	// Read again inside the transaction: of two finishes with one token,
+	// only the first finds it.
+	var userID string
+	err = tx.QueryRow(`SELECT user_id FROM reset_tokens WHERE token_hash = ? AND expires_at > ?`, tokenHash, store.Now()).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrBadResetToken
+	}
+	if err != nil {
+		return "", err
+	}
+	var disabled bool
+	var nextKey, nextRecovery, previousKeys string
+	if err := tx.QueryRow(`SELECT disabled, enc_next_key, enc_next_key_recovery, enc_previous_keys FROM users WHERE id = ?`, userID).
+		Scan(&disabled, &nextKey, &nextRecovery, &previousKeys); err != nil {
+		return "", err
+	}
+	if disabled {
+		return "", ErrAccountDisabled
+	}
+	if nextRecovery != "" {
+		// The words open the old next key; its commitment stays.
+		if freshNext {
+			return "", ValidationError{"nextKey"}
+		}
+		if !rewrapped(nextKey, in.EncNextKey) {
+			return "", ValidationError{"encNextKey"}
+		}
+	} else if !freshNext && (in.EncNextKey != "" || nextKey != "") {
+		// Without a recovery copy the old next key cannot be rewrapped: a
+		// fresh one replaces it, or the account had none.
+		return "", ValidationError{"nextKey"}
+	}
+	if !rewrapped(previousKeys, in.EncPreviousKeys) {
+		return "", ValidationError{"encPreviousKeys"}
+	}
+	if _, err := tx.Exec(`DELETE FROM reset_tokens WHERE user_id = ?`, userID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`UPDATE users SET kdf_salt = ?, auth_hash = ?, enc_private_master = ?, enc_next_key = ?, enc_previous_keys = ? WHERE id = ?`,
+		in.NewKdfSalt, newHash, in.EncPrivateMaster, in.EncNextKey, in.EncPreviousKeys, userID); err != nil {
+		return "", err
+	}
+	if freshNext {
+		if _, err := tx.Exec(`UPDATE users SET next_sign_hash = ?, enc_next_key_recovery = ? WHERE id = ?`, in.NextSignHash, in.EncNextKeyRecovery, userID); err != nil {
+			return "", err
+		}
+	}
+	for _, q := range []string{`DELETE FROM sessions WHERE user_id = ?`, `DELETE FROM devices WHERE user_id = ?`} {
+		if _, err := tx.Exec(q, userID); err != nil {
+			return "", err
+		}
+	}
+	return userID, tx.Commit()
 }
 
 // Me returns the caller's account.
