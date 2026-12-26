@@ -52,15 +52,36 @@ func ownerTx(tx *sql.Tx, vaultID, userID string) error {
 }
 
 type memberRecord struct {
-	VaultID    string  `json:"vaultId"`
-	Version    int     `json:"version"`
-	Prev       *string `json:"prev"`
-	Op         string  `json:"op"`
-	UserID     string  `json:"userId"`
-	Role       string  `json:"role"`
-	BoxPublic  string  `json:"boxPublic"`
-	SignPublic string  `json:"signPublic"`
+	VaultID      string  `json:"vaultId"`
+	Version      int     `json:"version"`
+	Prev         *string `json:"prev"`
+	Op           string  `json:"op"`
+	UserID       string  `json:"userId"`
+	Role         string  `json:"role"`
+	BoxPublic    string  `json:"boxPublic"`
+	SignPublic   string  `json:"signPublic"`
+	NextSignHash string  `json:"nextSignHash"`
+	// Request is the member's key-change request, carried by rekey and
+	// commit-next records.
+	Request *Signed `json:"request"`
+	// Acceptance is the invitee's signed acceptance, carried by an add
+	// that commits a next key.
+	Acceptance *Signed `json:"acceptance"`
 }
+
+// registeredKeys reads, inside tx, the account keys a user registered with
+// their password.
+func registeredKeys(tx *sql.Tx, userID string) (accountKeys, error) {
+	var k accountKeys
+	err := tx.QueryRow(`SELECT box_public, sign_public, next_sign_hash FROM users WHERE id = ?`, userID).Scan(&k.box, &k.sign, &k.next)
+	if errors.Is(err, sql.ErrNoRows) {
+		return k, ErrBadRequest
+	}
+	return k, err
+}
+
+// accountKeys are an account's public keys and next-key commitment.
+type accountKeys struct{ box, sign, next string }
 
 // AppendMembership stores the next membership record and updates members and
 // the vault owner from it. The server does not verify the signature or the
@@ -104,16 +125,22 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 			return ErrAlreadyMember
 		}
 		// The member row exists only because an invite was accepted. The
-		// keys and role must be those from that invite.
-		var inviteRole, box, sign string
-		err = tx.QueryRow(`SELECT role, accepted_box, accepted_sign FROM invites WHERE vault_id = ? AND accepted_user = ? AND status = 'accepted'`, vaultID, m.UserID).Scan(&inviteRole, &box, &sign)
+		// keys, role and commitment must be those from that invite; the
+		// commitment was bound to the registered one on accept, and the add
+		// that commits it embeds the invitee's signed acceptance as sent.
+		var inviteID, inviteRole, box, sign, next, acceptSig string
+		err = tx.QueryRow(`SELECT id, role, accepted_box, accepted_sign, accepted_next, accepted_sig FROM invites WHERE vault_id = ? AND accepted_user = ? AND status = 'accepted'`, vaultID, m.UserID).Scan(&inviteID, &inviteRole, &box, &sign, &next, &acceptSig)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrBadRequest
 		}
 		if err != nil {
 			return err
 		}
-		if m.Role != inviteRole || m.BoxPublic != box || m.SignPublic != sign {
+		if m.Role != inviteRole || m.BoxPublic != box || m.SignPublic != sign || m.NextSignHash != next {
+			return ErrBadRequest
+		}
+		if next == "" && m.Acceptance != nil ||
+			next != "" && (m.Acceptance == nil || m.Acceptance.Signature != acceptSig || !sameAcceptance(m.Acceptance.Record, vaultID, inviteID, m)) {
 			return ErrBadRequest
 		}
 		if _, err = tx.Exec(`UPDATE members SET role = ?, status = 'active' WHERE vault_id = ? AND user_id = ?`, m.Role, vaultID, m.UserID); err != nil {
@@ -142,6 +169,7 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 			`DELETE FROM members WHERE vault_id = ? AND user_id = ?`,
 			`DELETE FROM envelopes WHERE vault_id = ? AND user_id = ?`,
 			`DELETE FROM grants WHERE vault_id = ? AND user_id = ?`,
+			`DELETE FROM key_changes WHERE vault_id = ? AND user_id = ?`,
 		} {
 			if _, err = tx.Exec(q, vaultID, m.UserID); err != nil {
 				return err
@@ -166,6 +194,44 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 				return err
 			}
 		}
+	case "rekey", "commit-next":
+		// The member's keys change, or gain a commitment; the role does not.
+		if !exists || status != "active" || m.Role != role {
+			return ErrBadRequest
+		}
+		var reg accountKeys
+		if reg, err = registeredKeys(tx, m.UserID); err != nil {
+			return err
+		}
+		if m.Op == "rekey" {
+			if m.BoxPublic != reg.box || m.SignPublic != reg.sign || m.NextSignHash != reg.next ||
+				m.Request == nil || !validKeyChange(m.Request.Record, m.Request.Signature, vaultID, m.UserID, "rekey", reg) {
+				return ErrBadRequest
+			}
+		} else {
+			if err := sameKeys(tx, vaultID, m); err != nil {
+				return err
+			}
+			if err := uncommitted(tx, vaultID, m.UserID); err != nil {
+				return err
+			}
+			if reg.next == "" || m.NextSignHash != reg.next {
+				return ErrBadRequest
+			}
+			// Only the owner commits for itself without a request, so it
+			// cannot plant a commitment for someone else.
+			if m.Request == nil {
+				if m.UserID != userID {
+					return ErrBadRequest
+				}
+			} else if !validKeyChange(m.Request.Record, m.Request.Signature, vaultID, m.UserID, "commit-next", reg) ||
+				oldSignKey(m.Request.Record) != m.SignPublic {
+				// sameKeys made m.SignPublic the member's latest chain key.
+				return ErrBadRequest
+			}
+		}
+		// It answers the member's pending request, if any.
+		_, err = tx.Exec(`DELETE FROM key_changes WHERE vault_id = ? AND user_id = ?`, vaultID, m.UserID)
 	default:
 		return ErrBadRequest
 	}
@@ -178,10 +244,37 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 	return tx.Commit()
 }
 
-// sameKeys requires the record's keys to equal those in the user's earlier
-// records in the chain.
+// sameAcceptance reports whether an embedded acceptance names this vault,
+// invite and add record: its member, keys and commitment. The server does
+// not verify the signature (clients do).
+func sameAcceptance(record json.RawMessage, vaultID, inviteID string, m memberRecord) bool {
+	var a struct {
+		VaultID      string `json:"vaultId"`
+		UserID       string `json:"userId"`
+		InviteID     string `json:"inviteId"`
+		BoxPublic    string `json:"boxPublic"`
+		SignPublic   string `json:"signPublic"`
+		NextSignHash string `json:"nextSignHash"`
+	}
+	return json.Unmarshal(record, &a) == nil && a.VaultID == vaultID && a.UserID == m.UserID && a.InviteID == inviteID &&
+		a.BoxPublic == m.BoxPublic && a.SignPublic == m.SignPublic && a.NextSignHash == m.NextSignHash
+}
+
+// oldSignKey is the sign key a key-change request says it is made for.
+func oldSignKey(record json.RawMessage) string {
+	var r struct {
+		OldSignPublic string `json:"oldSignPublic"`
+	}
+	if json.Unmarshal(record, &r) != nil {
+		return ""
+	}
+	return r.OldSignPublic
+}
+
+// sameKeys requires the record's keys to equal those in the user's latest
+// record in the chain: a rekey legitimately changes them.
 func sameKeys(tx *sql.Tx, vaultID string, m memberRecord) error {
-	rows, err := tx.Query(`SELECT record FROM membership WHERE vault_id = ? ORDER BY version`, vaultID)
+	rows, err := tx.Query(`SELECT record FROM membership WHERE vault_id = ? ORDER BY version DESC`, vaultID)
 	if err != nil {
 		return err
 	}
@@ -197,6 +290,36 @@ func sameKeys(tx *sql.Tx, vaultID string, m memberRecord) error {
 		}
 		if prior.BoxPublic != m.BoxPublic || prior.SignPublic != m.SignPublic {
 			return ErrBadRequest
+		}
+		return nil
+	}
+	return rows.Err()
+}
+
+// uncommitted refuses a commit-next for a user whose chain entry already
+// commits to a next key. The commitment is set by create, add and
+// commit-next and replaced by rekey; other ops leave it as it is.
+func uncommitted(tx *sql.Tx, vaultID, userID string) error {
+	rows, err := tx.Query(`SELECT record FROM membership WHERE vault_id = ? ORDER BY version DESC`, vaultID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rec string
+		var prior memberRecord
+		if err := rows.Scan(&rec); err != nil {
+			return err
+		}
+		if json.Unmarshal([]byte(rec), &prior) != nil || prior.UserID != userID {
+			continue
+		}
+		switch prior.Op {
+		case "create", "add", "commit-next", "rekey":
+			if prior.NextSignHash != "" {
+				return ErrBadRequest
+			}
+			return nil
 		}
 	}
 	return rows.Err()

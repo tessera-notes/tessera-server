@@ -1,0 +1,1 @@
+ALTER TABLE invites ADD COLUMN accepted_sig TEXT NOT NULL DEFAULT '';

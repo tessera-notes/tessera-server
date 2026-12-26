@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/tessera-notes/tessera-server/internal/vaults"
+	"github.com/tessera-notes/tessera-server/internal/ws"
 )
 
 func (s *Server) routeSharing() {
@@ -50,6 +51,35 @@ func (s *Server) routeSharing() {
 			return
 		}
 		if err := s.vaults.PutGrant(r.Context(), r.PathValue("id"), session(r).UserID, in.UserID, in.Record, in.Signature, in.Envelopes); err != nil {
+			s.fail(w, vaultErr(err))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	s.mux.HandleFunc("POST /api/v1/vaults/{id}/key-changes", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		var in vaults.KeyChangeInput
+		if !readJSON(w, r, &in) {
+			return
+		}
+		vaultID := r.PathValue("id")
+		head, err := s.vaults.PutKeyChange(r.Context(), vaultID, session(r).UserID, in)
+		if err != nil {
+			s.fail(w, vaultErr(err))
+			return
+		}
+		s.hub.PublishEvent(vaultID, head, ws.EventKeyChange)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	s.mux.HandleFunc("GET /api/v1/vaults/{id}/key-changes", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		l, err := s.vaults.ListKeyChanges(r.PathValue("id"), session(r).UserID)
+		if err != nil {
+			s.fail(w, vaultErr(err))
+			return
+		}
+		writeJSON(w, http.StatusOK, l)
+	}))
+	s.mux.HandleFunc("DELETE /api/v1/vaults/{id}/key-changes/{userId}", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.vaults.DeleteKeyChange(r.Context(), r.PathValue("id"), session(r).UserID, r.PathValue("userId")); err != nil {
 			s.fail(w, vaultErr(err))
 			return
 		}

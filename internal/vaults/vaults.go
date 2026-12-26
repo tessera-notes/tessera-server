@@ -100,12 +100,13 @@ func CanWrite(role string) bool { return role == "owner" || role == "editor" }
 // and the creator's envelope; the creator becomes the owner.
 func (s *Service) Create(ctx context.Context, userID string, in CreateInput) error {
 	var m struct {
-		VaultID string  `json:"vaultId"`
-		Version int     `json:"version"`
-		Op      string  `json:"op"`
-		UserID  string  `json:"userId"`
-		Role    string  `json:"role"`
-		Prev    *string `json:"prev"`
+		VaultID      string  `json:"vaultId"`
+		Version      int     `json:"version"`
+		Op           string  `json:"op"`
+		UserID       string  `json:"userId"`
+		Role         string  `json:"role"`
+		Prev         *string `json:"prev"`
+		NextSignHash string  `json:"nextSignHash"`
 	}
 	var e struct {
 		VaultID string `json:"vaultId"`
@@ -129,6 +130,14 @@ func (s *Service) Create(ctx context.Context, userID string, in CreateInput) err
 	}
 	if n > 0 {
 		return ErrExists
+	}
+	// The genesis commits to the creator's registered next key, if any.
+	reg, err := registeredKeys(tx, userID)
+	if err != nil {
+		return err
+	}
+	if m.NextSignHash != reg.next {
+		return ErrBadRequest
 	}
 	now := store.Now()
 	stmts := []struct {

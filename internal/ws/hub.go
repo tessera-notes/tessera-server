@@ -13,8 +13,14 @@ type Notice struct {
 	Event string `json:"event,omitempty"`
 }
 
-// EventInviteAccepted says a vault has a new pending member to activate.
-const EventInviteAccepted = "invite-accepted"
+// Events a notice can name.
+const (
+	// EventInviteAccepted says a vault has a new pending member to activate.
+	EventInviteAccepted = "invite-accepted"
+	// EventKeyChange says a member posted a key-change request for the
+	// owner to accept.
+	EventKeyChange = "key-change"
+)
 
 // Sub is one subscriber; read notices from C.
 type Sub struct {
