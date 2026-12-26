@@ -4,6 +4,10 @@ The sync server for Tessera: accounts, end-to-end encrypted vault storage, a cha
 
 Run it with `go run ./cmd/tessera-server`. It listens on `TESSERA_ADDR` (default `:8484`) and keeps its SQLite database and blobs in `TESSERA_DATA_DIR` (default `./data`). On first start it prints a one-time setup code that the first sign-up (the admin) must enter. Run the checks with `make check`.
 
+## Running it for yourself and friends
+
+[docs/self-hosting.md](docs/self-hosting.md) sets the server up with Docker: with your own domain, over Tailscale, or behind a reverse proxy you already have.
+
 ## Licence
 
 Copyright (C) 2026 retransmit

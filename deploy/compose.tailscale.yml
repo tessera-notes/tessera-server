@@ -1,0 +1,46 @@
+# Recipe (b): reach the server only over your Tailscale network, with HTTPS
+# from Tailscale. No ports are opened. See docs/self-hosting.md.
+name: tessera
+
+services:
+  server:
+    build: ..
+    restart: unless-stopped
+    environment:
+      TESSERA_SIGNUP_MODE: ${TESSERA_SIGNUP_MODE:-}
+      TESSERA_MAX_FILE_MB: ${TESSERA_MAX_FILE_MB:-}
+      TESSERA_RETENTION_DAYS: ${TESSERA_RETENTION_DAYS:-}
+      TESSERA_DEFAULT_QUOTA_MB: ${TESSERA_DEFAULT_QUOTA_MB:-}
+      TESSERA_METRICS: ${TESSERA_METRICS:-}
+      TESSERA_PUBLIC_URL: ${TESSERA_PUBLIC_URL:-}
+      # The Tailscale container, on this network, is believed about the
+      # client's address, so that rate limits are per person.
+      TESSERA_TRUSTED_PROXIES: ${TESSERA_NET:-10.213.86}.0/24
+    volumes:
+      - data:/data
+
+  tailscale:
+    image: tailscale/tailscale:latest
+    restart: unless-stopped
+    depends_on:
+      - server
+    environment:
+      # Needed for the first start only; the login is kept in the volume.
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_AUTH_ONCE: "true"
+      TS_HOSTNAME: ${TESSERA_TS_NAME:-tessera}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - tailscale_state:/var/lib/tailscale
+      - ./tailscale-serve.json:/config/serve.json:ro
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${TESSERA_NET:-10.213.86}.0/24
+
+volumes:
+  data:
+  tailscale_state:

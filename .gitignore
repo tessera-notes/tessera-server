@@ -2,3 +2,4 @@ data/
 bin/
 /tessera-server
 *.test
+deploy/.env

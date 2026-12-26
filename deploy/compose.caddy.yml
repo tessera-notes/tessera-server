@@ -1,0 +1,47 @@
+# Recipe (a): Caddy gets a certificate for your domain and passes requests
+# to the server. See docs/self-hosting.md.
+name: tessera
+
+services:
+  server:
+    build: ..
+    restart: unless-stopped
+    environment:
+      TESSERA_SIGNUP_MODE: ${TESSERA_SIGNUP_MODE:-}
+      TESSERA_MAX_FILE_MB: ${TESSERA_MAX_FILE_MB:-}
+      TESSERA_RETENTION_DAYS: ${TESSERA_RETENTION_DAYS:-}
+      TESSERA_DEFAULT_QUOTA_MB: ${TESSERA_DEFAULT_QUOTA_MB:-}
+      TESSERA_METRICS: ${TESSERA_METRICS:-}
+      TESSERA_PUBLIC_URL: ${TESSERA_PUBLIC_URL:-}
+      # Caddy, on this network, is believed about the client's address, so
+      # that rate limits are per person and not shared by everyone.
+      TESSERA_TRUSTED_PROXIES: ${TESSERA_NET:-10.213.84}.0/24
+    volumes:
+      - data:/data
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on:
+      - server
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      TESSERA_DOMAIN: ${TESSERA_DOMAIN:?set TESSERA_DOMAIN in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${TESSERA_NET:-10.213.84}.0/24
+
+volumes:
+  data:
+  caddy_data:
+  caddy_config:
