@@ -15,12 +15,14 @@ import (
 	"github.com/tessera-notes/tessera-server/internal/store"
 )
 
-// backupPause is how long blob deletion stays paused if a backup is killed
-// before it can lift the pause.
+// backupPause is how long blob deletion stays paused after a backup, so the
+// blobs folder can be copied.
 const backupPause = time.Hour
 
 // backup copies the database of dataDir, which may be in use, to dest. Blob
-// deletion is paused meanwhile, so the blobs the copy references stay.
+// deletion is paused meanwhile and for backupPause afterwards, so the blobs
+// the copy references stay until they are copied too. A failed backup lifts
+// the pause.
 func backup(ctx context.Context, dataDir, dest string) (err error) {
 	release, err := lockFile(filepath.Join(dataDir, backupLock))
 	if errors.Is(err, errLocked) {
@@ -38,11 +40,17 @@ func backup(ctx context.Context, dataDir, dest string) (err error) {
 		return err
 	}
 	defer st.Close()
-	until := strconv.FormatInt(time.Now().Add(backupPause).Unix(), 10)
-	if err := st.SetSetting(housekeeping.KeyBlobDeletesPausedUntil, until); err != nil {
+	pause := func() error {
+		until := strconv.FormatInt(time.Now().Add(backupPause).Unix(), 10)
+		return st.SetSetting(housekeeping.KeyBlobDeletesPausedUntil, until)
+	}
+	if err := pause(); err != nil {
 		return err
 	}
 	defer func() {
+		if err == nil {
+			return
+		}
 		if _, e := st.DB.Exec(`DELETE FROM settings WHERE key = ?`, housekeeping.KeyBlobDeletesPausedUntil); e != nil {
 			err = errors.Join(err, fmt.Errorf("blob deletion stays paused for an hour: %w", e))
 		}
@@ -66,6 +74,10 @@ func backup(ctx context.Context, dataDir, dest string) (err error) {
 		return fmt.Errorf("the copy is not usable: %w", err)
 	}
 	if err := syncPath(tmp); err != nil {
+		return err
+	}
+	// The hour counts from the end of the backup.
+	if err := pause(); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, dest); err != nil {

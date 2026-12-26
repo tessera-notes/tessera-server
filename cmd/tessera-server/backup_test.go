@@ -204,15 +204,22 @@ func TestBackupConsistentWhileServing(t *testing.T) {
 	if a != b || a == 0 {
 		t.Fatalf("torn pairs in the copy: %d and %d", a, b)
 	}
-	// The pause was in place when the copy was taken, and is gone now.
+	// The pause was in place when the copy was taken, and stays for an hour
+	// after the backup, while the blobs folder is copied.
 	v, err := cp.Setting(pauseKey)
 	var until int64
 	fmt.Sscan(v, &until)
 	if err != nil || until < started+3590 || until > started+3700 {
 		t.Fatalf("pause during the backup: %q %v", v, err)
 	}
-	if n := count(t, live, `SELECT COUNT(*) FROM settings WHERE key = '`+pauseKey+`'`); n != 0 {
-		t.Fatal("the pause is still set")
+	v, err = live.Setting(pauseKey)
+	var after int64
+	fmt.Sscan(v, &after)
+	if err != nil || after < until || after > time.Now().Unix()+3600 {
+		t.Fatalf("pause after the backup: %q %v", v, err)
+	}
+	if !strings.Contains(out, "paused for an hour") {
+		t.Fatalf("output: %s", out)
 	}
 
 	// An existing file is never overwritten.

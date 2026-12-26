@@ -107,11 +107,11 @@ func runBackup(cmd, file string, stdout, stderr io.Writer) int {
 		if _, ok := databasePath(cfg, stderr); !ok {
 			return 1
 		}
-		// An interrupted backup still lifts its pause.
+		// An interrupted backup is a failed one, which lifts its pause.
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
 		if err = backup(ctx, cfg.DataDir, file); err == nil {
-			fmt.Fprintf(stdout, "Backed up the database to %s.\nNow back up the blobs folder (%s) too.\n", file, filepath.Join(cfg.DataDir, "blobs"))
+			fmt.Fprintf(stdout, "Backed up the database to %s.\nBlob deletion is paused for an hour: copy the blobs folder (%s) now.\n", file, filepath.Join(cfg.DataDir, "blobs"))
 		}
 	case "restore":
 		// The data folder may be new: a restore onto a fresh machine.
