@@ -278,8 +278,8 @@ func TestTombstoneKeptForever(t *testing.T) {
 
 func TestHousekeepingKeepsFreshBlobs(t *testing.T) {
 	f := newFixture(t)
-	young := f.blob(10, 59*time.Minute)
-	old := f.blob(20, 61*time.Minute)
+	young := f.blob(10, 23*time.Hour)
+	old := f.blob(20, 25*time.Hour)
 	used := f.blob(40, 100*day)
 	f.change(ids.New(), false, &used, 100*day)
 	if f.owned() != 70 {
@@ -310,7 +310,7 @@ func TestHousekeepingKeepsFreshBlobs(t *testing.T) {
 	}
 
 	// A file on disk with no row (a crash between the row's deletion and
-	// the file's) goes once older than an hour; a younger one may be an
+	// the file's) goes once older than a day; a younger one may be an
 	// upload about to record its row. A file whose row exists never goes.
 	orphanOld, orphanYoung := ids.New(), ids.New()
 	for _, id := range []string{orphanOld, orphanYoung} {
@@ -318,17 +318,21 @@ func TestHousekeepingKeepsFreshBlobs(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	past := f.now.Add(-2 * time.Hour)
+	past := f.now.Add(-25 * time.Hour)
 	for _, id := range []string{orphanOld, used} {
 		if err := os.Chtimes(filepath.Join(f.dir, f.vault, id), past, past); err != nil {
 			t.Fatal(err)
 		}
 	}
+	recent := f.now.Add(-23 * time.Hour)
+	if err := os.Chtimes(filepath.Join(f.dir, f.vault, orphanYoung), recent, recent); err != nil {
+		t.Fatal(err)
+	}
 	f.run(f.now)
 	if f.onDisk(orphanOld) || !f.onDisk(orphanYoung) || !f.onDisk(used) || !f.onDisk(young) {
 		t.Fatalf("sweep: old %v young %v used %v", f.onDisk(orphanOld), f.onDisk(orphanYoung), f.onDisk(used))
 	}
-	// Two hours later the young blob is old and unused.
+	// Two hours later the young blob is over a day old and unused.
 	r = f.run(f.now.Add(2 * time.Hour))
 	if r.Blobs != 1 || f.onDisk(young) || !f.onDisk(used) || f.owned() != 40 {
 		t.Fatalf("later: %+v owned %d", r, f.owned())

@@ -2,7 +2,7 @@
 // replaced longer ago than the retention period, blobs no change references,
 // stale invites and expired sign-up codes. It never deletes a file's newest
 // version, a version replaced within the retention period, a deleted file's
-// newest tombstone or its files row, or a blob younger than one hour.
+// newest tombstone or its files row, or a blob younger than a day.
 package housekeeping
 
 import (
@@ -30,8 +30,9 @@ const (
 	// batch is the most rows one transaction deletes, so syncing never
 	// waits long.
 	batch = 500
-	// blobGrace protects an upload whose commit has not landed yet.
-	blobGrace = time.Hour
+	// blobGrace protects an upload whose commit has not landed yet, even
+	// from a slow client that uploads a large batch before committing it.
+	blobGrace = 24 * time.Hour
 	// openInviteGrace is how long an open invite is kept past its expiry.
 	openInviteGrace = 7 * 24 * time.Hour
 	// acceptedInviteGrace is how long an accepted invite waits for the
@@ -234,7 +235,7 @@ func blobsPaused(tx *sql.Tx, now time.Time) (bool, error) {
 }
 
 // pruneBlobs deletes the blobs no change row references that are older than
-// an hour. Each batch deletes the rows and lowers the owners' counters in
+// a day. Each batch deletes the rows and lowers the owners' counters in
 // one transaction; the files are removed from disk after it commits. A
 // crash in between leaves files without rows, which sweepFiles removes on a
 // later run. Disk errors are returned apart from database errors.
@@ -306,7 +307,7 @@ func pruneBlobs(ctx context.Context, db *sql.DB, b blobs.Store, now time.Time, r
 }
 
 // sweepFiles removes files on disk that have no blobs row and were last
-// written more than an hour ago: blobs whose row was deleted before a crash,
+// written more than a day ago: blobs whose row was deleted before a crash,
 // and uploads that never finished. A younger file may be an upload about to
 // record its row. Each batch checks for the rows and removes the files
 // inside one transaction, so no row can be recorded for a file meanwhile; a
