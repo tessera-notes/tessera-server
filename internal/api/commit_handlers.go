@@ -45,12 +45,12 @@ func (s *Server) routeCommits() {
 			writeError(w, 400, "bad_request")
 			return
 		}
-		changes, head, err := s.vaults.Changes(r.PathValue("id"), session(r).UserID, since, limit)
+		page, err := s.vaults.Changes(r.PathValue("id"), session(r).UserID, since, limit)
 		if err != nil {
 			s.fail(w, vaultErr(err))
 			return
 		}
-		writeJSON(w, 200, map[string]any{"changes": changes, "headSeq": head})
+		writeJSON(w, 200, page)
 	}))
 	s.mux.HandleFunc("GET /api/v1/ws", s.serveWS)
 }

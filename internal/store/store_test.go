@@ -63,3 +63,18 @@ func TestServerSecretIsStable(t *testing.T) {
 		t.Fatal("server secret not stable")
 	}
 }
+
+func TestGenerationIsMadeOnceAndKept(t *testing.T) {
+	dir := t.TempDir()
+	s, _ := openLogged(t, dir)
+	g, err := s.Setting(KeyGeneration)
+	if err != nil || len(g) < 16 {
+		t.Fatalf("a fresh database has no generation: %q %v", g, err)
+	}
+	s.Close()
+	s2, _ := openLogged(t, dir)
+	defer s2.Close()
+	if again, _ := s2.Setting(KeyGeneration); again != g {
+		t.Fatalf("the generation changed on restart: %q then %q", g, again)
+	}
+}

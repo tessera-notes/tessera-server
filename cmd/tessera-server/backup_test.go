@@ -293,6 +293,53 @@ func TestRestoreSignsEveryoneOut(t *testing.T) {
 	}
 }
 
+func TestRestoreStartsANewGeneration(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TESSERA_DATA_DIR", dir)
+	db := filepath.Join(dir, "tessera.db")
+	st := openStore(t, db)
+	addUser(t, st, "alice")
+	exec(t, st, `INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES ('va', 'alice', '', 7, 1), ('vb', 'alice', '', 0, 1)`)
+	before, _ := st.Setting("server_generation")
+	if before == "" {
+		t.Fatal("no generation before the backup")
+	}
+	backup := filepath.Join(t.TempDir(), "backup.db")
+	if code, out := cli("backup", backup); code != 0 {
+		t.Fatalf("backup: %d %s", code, out)
+	}
+	// Changes after the backup, and a vault made after it.
+	exec(t, st, `UPDATE vaults SET head_seq = 12 WHERE id = 'va'`)
+	exec(t, st, `INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES ('vc', 'alice', '', 3, 1)`)
+	st.Close()
+
+	if code, out := cli("restore", backup); code != 0 {
+		t.Fatalf("restore: %d %s", code, out)
+	}
+	got := openStore(t, db)
+	after, _ := got.Setting("server_generation")
+	if after == "" || after == before {
+		t.Fatalf("generation after the restore: %q (was %q)", after, before)
+	}
+	heads := map[string]int64{}
+	rows, err := got.DB.Query(`SELECT vault_id, head_seq FROM restored_heads`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var v string
+		var h int64
+		if err := rows.Scan(&v, &h); err != nil {
+			t.Fatal(err)
+		}
+		heads[v] = h
+	}
+	rows.Close()
+	if len(heads) != 2 || heads["va"] != 7 || heads["vb"] != 0 {
+		t.Fatalf("restored heads: %v", heads)
+	}
+}
+
 func TestRestoreKeepsAnUncheckpointedDatabase(t *testing.T) {
 	// A server that was killed leaves its latest writes in the WAL file.
 	src := t.TempDir()

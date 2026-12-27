@@ -45,6 +45,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := s.ensureGeneration(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -127,6 +131,25 @@ func (s *Store) loadSecret() error {
 		}
 	}
 	s.secret, err = base64.RawURLEncoding.DecodeString(v)
+	return err
+}
+
+// KeyGeneration is the settings key of the server generation: a random
+// value made with the database and replaced by each restore from a backup,
+// so a device can tell that the server it synced with went back.
+const KeyGeneration = "server_generation"
+
+// NewGeneration returns a fresh random server generation.
+func NewGeneration() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func (s *Store) ensureGeneration() error {
+	_, err := s.DB.Exec(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING`, KeyGeneration, NewGeneration())
 	return err
 }
 

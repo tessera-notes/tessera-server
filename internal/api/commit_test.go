@@ -259,3 +259,33 @@ func TestCORSAllowsAppOrigins(t *testing.T) {
 		t.Fatal(fmt.Sprint("no CORS header on GET: ", r.Header))
 	}
 }
+
+func TestChangesCarryTheGeneration(t *testing.T) {
+	s, a, v := setupVault(t)
+	s.commit(a, v, change(b64(16), 0, nil))
+	gen, err := s.store.Setting("server_generation")
+	if err != nil || gen == "" {
+		t.Fatalf("generation: %q %v", gen, err)
+	}
+	r := s.do("GET", "/vaults/"+v+"/changes?since=0", a.token, nil)
+	if r.body["generation"] != gen {
+		t.Fatalf("generation in changes: %s", r.raw)
+	}
+	// No restore record: no restoredHead.
+	if _, ok := r.body["restoredHead"]; ok {
+		t.Fatalf("restoredHead without a restore: %s", r.raw)
+	}
+	if _, err := s.store.DB.Exec(`INSERT INTO restored_heads (vault_id, head_seq) VALUES (?, 1)`, v); err != nil {
+		t.Fatal(err)
+	}
+	r = s.do("GET", "/vaults/"+v+"/changes?since=0", a.token, nil)
+	if r.body["restoredHead"] != float64(1) || r.body["generation"] != gen {
+		t.Fatalf("after a restore: %s", r.raw)
+	}
+	// Another vault of the same server has no record.
+	other := s.createVault(a)
+	r = s.do("GET", "/vaults/"+other+"/changes?since=0", a.token, nil)
+	if _, ok := r.body["restoredHead"]; ok || r.body["generation"] != gen {
+		t.Fatalf("a vault without a record: %s", r.raw)
+	}
+}
