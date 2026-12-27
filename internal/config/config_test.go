@@ -104,3 +104,18 @@ func TestDeletedRetention(t *testing.T) {
 		}
 	}
 }
+
+func TestBackupToken(t *testing.T) {
+	if c, err := Load(); err != nil || c.BackupToken != "" {
+		t.Fatalf("default: %v", err)
+	}
+	token := strings.Repeat("k", 32)
+	t.Setenv("TESSERA_BACKUP_TOKEN", token+"\n")
+	if c, err := Load(); err != nil || c.BackupToken != token {
+		t.Fatalf("set: %q %v", c.BackupToken, err)
+	}
+	t.Setenv("TESSERA_BACKUP_TOKEN", "short-secret")
+	if _, err := Load(); err == nil || strings.Contains(err.Error(), "short-secret") {
+		t.Fatalf("a short token: %v", err)
+	}
+}

@@ -94,6 +94,7 @@ func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
 	s.routeInvites()
 	s.routeHistory()
 	s.routeAdmin()
+	s.routeBackup()
 	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version, "maxFileMB": cfg.MaxFileMB})
 	})
@@ -114,9 +115,14 @@ func writeError(w http.ResponseWriter, status int, code string) {
 
 // cors lets the app's renderer and WebView (other origins) call the API.
 // Requests authenticate with bearer tokens, never cookies, so any origin is
-// safe to allow.
+// safe to allow. The backup endpoints are for the backup container, not for
+// browsers, so they get no CORS answer.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == pathBackupCopy || r.URL.Path == pathBackupStatus {
+			next.ServeHTTP(w, r)
+			return
+		}
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", "*")
 		if r.Method == http.MethodOptions {

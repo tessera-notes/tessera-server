@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/tessera-notes/tessera-server/internal/admin"
+	"github.com/tessera-notes/tessera-server/internal/backup"
 	"github.com/tessera-notes/tessera-server/internal/config"
 	"github.com/tessera-notes/tessera-server/internal/store"
 )
@@ -22,13 +23,18 @@ const usage = `usage:
   tessera-server admin reset-settings          clear the admin settings; the environment's apply
   tessera-server backup <path>                 copy the database to a new file
   tessera-server restore <path>                put a backup back and sign everyone out
+  tessera-server restore --check-only <path> [--blobs-list <file>]
+                                               check a backup, restore nothing
 `
 
 // runCLI runs a command on the database in TESSERA_DATA_DIR and returns the
 // exit code. Whoever has a shell on the machine is trusted. All but restore
 // work while the server runs: SQLite in WAL mode lets both write.
 func runCLI(args []string, stdout, stderr io.Writer) int {
-	if len(args) == 2 && (args[0] == "backup" || args[0] == "restore") {
+	if len(args) > 1 && args[0] == "restore" && args[1] == "--check-only" {
+		return runCheck(args[2:], stdout, stderr)
+	}
+	if len(args) == 2 && (args[0] == "backup" || args[0] == "restore") && !strings.HasPrefix(args[1], "--") {
 		return runBackup(args[0], args[1], stdout, stderr)
 	}
 	if len(args) < 2 || args[0] != "admin" {
@@ -96,6 +102,23 @@ func databasePath(cfg config.Config, stderr io.Writer) (string, bool) {
 	return path, true
 }
 
+// runCheck is restore --check-only: <path> [--blobs-list <file>]. It reads
+// no configuration, so it also runs where there is no server.
+func runCheck(args []string, stdout, stderr io.Writer) int {
+	var list string
+	if len(args) == 3 && args[1] == "--blobs-list" {
+		list = args[2]
+	} else if len(args) != 1 {
+		fmt.Fprint(stderr, usage)
+		return 2
+	}
+	if err := checkOnly(args[0], list, stdout); err != nil {
+		fmt.Fprintf(stderr, "check failed: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func runBackup(cmd, file string, stdout, stderr io.Writer) int {
 	cfg, err := config.Load()
 	if err != nil {
@@ -110,7 +133,7 @@ func runBackup(cmd, file string, stdout, stderr io.Writer) int {
 		// An interrupted backup is a failed one, which lifts its pause.
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer stop()
-		if err = backup(ctx, cfg.DataDir, file); err == nil {
+		if err = backup.Copy(ctx, cfg.DataDir, file); err == nil {
 			fmt.Fprintf(stdout, "Backed up the database to %s.\nBlob deletion is paused for an hour: copy the blobs folder (%s) now.\n", file, filepath.Join(cfg.DataDir, "blobs"))
 		}
 	case "restore":

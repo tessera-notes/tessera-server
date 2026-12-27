@@ -572,6 +572,7 @@ type Stats struct {
 	// LastHousekeeping is the latest housekeeping report, null before the
 	// first run.
 	LastHousekeeping json.RawMessage `json:"lastHousekeeping"`
+	Backup           BackupState     `json:"backup"`
 }
 
 // Stats counts accounts, vaults and blobs, and reads the latest
@@ -588,6 +589,9 @@ func (s *Service) Stats() (Stats, error) {
 	}
 	if last != "" && json.Valid([]byte(last)) {
 		out.LastHousekeeping = json.RawMessage(last)
+	}
+	if out.Backup, err = s.Backup(time.Now()); err != nil {
+		return Stats{}, err
 	}
 	return out, nil
 }

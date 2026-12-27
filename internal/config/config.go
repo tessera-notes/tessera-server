@@ -36,6 +36,10 @@ type Config struct {
 	// Metrics is the address of a second listener that serves /metrics;
 	// empty means off.
 	Metrics string
+	// BackupToken, from TESSERA_BACKUP_TOKEN, lets the backup container ask
+	// for a copy of the database and report how backups went. Empty turns
+	// those endpoints off. It is a secret: never log it.
+	BackupToken string
 }
 
 // MaxQuotaMB is the largest quota that can be set, a petabyte, so that a
@@ -49,6 +53,9 @@ const (
 	MaxRetentionDays = 36500
 	MaxFileMB        = 1 << 20
 )
+
+// minBackupToken is the shortest TESSERA_BACKUP_TOKEN accepted.
+const minBackupToken = 32
 
 // DefaultDeletedRetentionDays applies when
 // TESSERA_DELETED_RETENTION_DAYS is unset, unless the version retention is
@@ -84,6 +91,13 @@ func Load() (Config, error) {
 			return c, fmt.Errorf("TESSERA_METRICS must be a listen address such as 127.0.0.1:9090, not %q", v)
 		}
 		c.Metrics = v
+	}
+	// The error never shows the value.
+	if v := strings.TrimSpace(os.Getenv("TESSERA_BACKUP_TOKEN")); v != "" {
+		if len(v) < minBackupToken {
+			return c, fmt.Errorf("TESSERA_BACKUP_TOKEN must be at least %d random characters, or empty to turn the backup endpoints off", minBackupToken)
+		}
+		c.BackupToken = v
 	}
 	if v := os.Getenv("TESSERA_SIGNUP_MODE"); v != "" {
 		if v != "open" && v != "invite" && v != "closed" {

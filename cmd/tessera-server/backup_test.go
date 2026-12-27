@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tessera-notes/tessera-server/internal/backup"
 	"github.com/tessera-notes/tessera-server/internal/config"
 	"github.com/tessera-notes/tessera-server/internal/store"
 )
@@ -376,14 +379,14 @@ func TestRestoreKeepsHistory(t *testing.T) {
 	st.Close()
 	restoreFrom := func() {
 		t.Helper()
-		backup := filepath.Join(t.TempDir(), "backup.db")
-		if code, out := cli("backup", backup); code != 0 {
+		file := filepath.Join(t.TempDir(), "backup.db")
+		if code, out := cli("backup", file); code != 0 {
 			t.Fatalf("backup: %d %s", code, out)
 		}
-		if code, out := cli("restore", backup); code != 0 {
+		if code, out := cli("restore", file); code != 0 {
 			t.Fatalf("restore: %d %s", code, out)
 		}
-		removeDatabase(db + ".before-restore")
+		backup.RemoveDatabase(db + ".before-restore")
 	}
 	restoreFrom()
 	st = openStore(t, db)
@@ -583,5 +586,109 @@ func TestConfigRejectsABadMetricsAddress(t *testing.T) {
 	t.Setenv("TESSERA_METRICS", "9090")
 	if _, err := config.Load(); err == nil {
 		t.Fatal("accepted an address without a port")
+	}
+}
+
+// tree is every file under dir with its contents.
+func tree(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		out[p] = string(b)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestRestoreCheckOnlyChangesNothing(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TESSERA_DATA_DIR", dir)
+	st := openStore(t, filepath.Join(dir, "tessera.db"))
+	addUser(t, st, "alice")
+	exec(t, st, `INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES ('va', 'alice', '', 3, 1)`)
+	exec(t, st, `INSERT INTO sessions (token_hash, user_id, device_id, created, last_seen) SELECT 't', 'alice', 'd', 1, 1 WHERE 0`)
+	for seq, blob := range []any{"blob-b", "blob-a", "blob-b", nil} {
+		exec(t, st, `INSERT INTO changes (vault_id, seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, device_id, user_id, membership_version, signature, time)
+			VALUES ('va', ?, 'f', ?, 0, 1, 0, '', ?, 'd', 'alice', 1, '', 1)`, seq+1, seq+1, blob)
+	}
+	// Uploaded but referenced by no change.
+	exec(t, st, `INSERT INTO blobs (vault_id, id, size, created) VALUES ('va', 'blob-unused', 1, 1)`)
+	src := t.TempDir()
+	backupFile := filepath.Join(src, "backup.db")
+	if code, out := cli("backup", backupFile); code != 0 {
+		t.Fatalf("backup: %d %s", code, out)
+	}
+	st.Close()
+	was, wasData := tree(t, src), tree(t, dir)
+
+	// It needs no data folder.
+	t.Setenv("TESSERA_DATA_DIR", filepath.Join(t.TempDir(), "absent"))
+	list := filepath.Join(t.TempDir(), "blobs.txt")
+	code, out := cli("restore", "--check-only", backupFile, "--blobs-list", list)
+	if code != 0 {
+		t.Fatalf("check: %d %s", code, out)
+	}
+	if b, err := os.ReadFile(list); err != nil || string(b) != "blob-a\nblob-b\n" {
+		t.Fatalf("blobs list: %q %v", b, err)
+	}
+	if code, out := cli("restore", "--check-only", backupFile); code != 0 {
+		t.Fatalf("check without a list: %d %s", code, out)
+	}
+	t.Setenv("TESSERA_DATA_DIR", dir)
+	if code, out := cli("restore", "--check-only", backupFile); code != 0 {
+		t.Fatalf("check beside a data folder: %d %s", code, out)
+	}
+	if !maps.Equal(tree(t, src), was) || !maps.Equal(tree(t, dir), wasData) {
+		t.Fatal("a check changed files")
+	}
+
+	// The list never replaces a file.
+	for _, path := range []string{list, backupFile, filepath.Join(dir, "tessera.db")} {
+		if code, out := cli("restore", "--check-only", backupFile, "--blobs-list", path); code != 1 || !strings.Contains(out, "exists") {
+			t.Errorf("list over %s: %d %s", path, code, out)
+		}
+	}
+	if !maps.Equal(tree(t, src), was) || !maps.Equal(tree(t, dir), wasData) {
+		t.Fatal("a list replaced a file")
+	}
+
+	junk := filepath.Join(t.TempDir(), "junk.db")
+	if err := os.WriteFile(junk, []byte("not a database, however long this line may be"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newer := filepath.Join(t.TempDir(), "newer.db")
+	copyFile(t, backupFile, newer)
+	n := openStore(t, newer)
+	exec(t, n, `INSERT INTO schema_migrations (name) VALUES ('999_future.sql')`)
+	n.Close()
+	half := filepath.Join(t.TempDir(), "half.db")
+	copyFile(t, backupFile, half)
+	copyFile(t, backupFile, half+"-wal")
+	for _, path := range []string{junk, newer, half, filepath.Join(src, "absent.db")} {
+		none := filepath.Join(t.TempDir(), "list")
+		if code, out := cli("restore", "--check-only", path, "--blobs-list", none); code != 1 || out == "" {
+			t.Errorf("%s: %d %s", filepath.Base(path), code, out)
+		}
+		if _, err := os.Stat(none); !os.IsNotExist(err) {
+			t.Errorf("%s: a list was written", filepath.Base(path))
+		}
+	}
+	for _, args := range [][]string{
+		{"restore", "--check-only"},
+		{"restore", "--check-only", backupFile, "--blobs-list"},
+		{"restore", "--check-only", backupFile, "--other", "x"},
+		{"restore", backupFile, "--blobs-list", "x"},
+		{"restore", "--blobs-list"},
+	} {
+		if code, out := cli(args...); code != 2 || !strings.Contains(out, "usage") {
+			t.Errorf("%v: %d %s", args, code, out)
+		}
 	}
 }
