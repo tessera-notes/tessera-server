@@ -539,7 +539,8 @@ type Deleted struct {
 // owns with everything in them (their restore heads too, which have no
 // foreign key), its member rows, envelopes, grants, key-change requests and
 // accepted invites in vaults of others, its sessions, devices, keyring and
-// reset tokens, unlinks the sign-up code it used, and deletes the account,
+// reset tokens, marks the sign-up code it used as used by a deleted
+// account (it stays spent), and deletes the account,
 // whose email is then free. The membership chains of other vaults keep
 // their records naming it: they are signed history. No other account's
 // byte counter changes: the deleted vaults' bytes were counted against
@@ -628,7 +629,7 @@ func (s *Service) DeleteUser(ctx context.Context, callerID, id, confirmEmail str
 		`DELETE FROM devices WHERE user_id = ?`,
 		`DELETE FROM keyrings WHERE user_id = ?`,
 		`DELETE FROM reset_tokens WHERE user_id = ?`,
-		`UPDATE signup_codes SET used_by = NULL WHERE used_by = ?`,
+		`UPDATE signup_codes SET used_by = '` + UsedByDeleted + `' WHERE used_by = ?`,
 		`DELETE FROM users WHERE id = ?`,
 	} {
 		if _, err := tx.Exec(q, id); err != nil {
@@ -668,6 +669,11 @@ func (s *Service) MakeAdmin(ctx context.Context, email string) (wasDisabled bool
 	return wasDisabled, tx.Commit()
 }
 
+// UsedByDeleted is what a sign-up code's used_by holds once the account
+// that used it was deleted: not NULL, so the code stays spent, and never an
+// account id (those are 22 characters).
+const UsedByDeleted = "deleted"
+
 // NewCode is a freshly created sign-up code, the only time it is shown.
 type NewCode struct {
 	ID        string `json:"id"`
@@ -681,8 +687,11 @@ type Code struct {
 	Note      string `json:"note"`
 	Created   int64  `json:"created"`
 	ExpiresAt int64  `json:"expiresAt"`
-	// UsedBy is the account that signed up with the code, nil while unused.
+	// UsedBy is the account that signed up with the code, nil while unused,
+	// or UsedByDeleted once that account was deleted.
 	UsedBy *string `json:"usedBy"`
+	// UsedByDeleted says the account that used the code was deleted.
+	UsedByDeleted bool `json:"usedByDeleted,omitempty"`
 }
 
 // CreateSignupCode makes a single-use sign-up code that lasts days (0 means
@@ -723,6 +732,7 @@ func (s *Service) SignupCodes() ([]Code, error) {
 		}
 		if used.Valid {
 			c.UsedBy = &used.String
+			c.UsedByDeleted = used.String == UsedByDeleted
 		}
 		out = append(out, c)
 	}

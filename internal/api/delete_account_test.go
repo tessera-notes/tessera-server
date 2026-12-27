@@ -47,8 +47,8 @@ var accountTables = []struct{ table, columns, mine string }{
 	{"restore_heads", "*", "vault_id = :v"},
 	{"restores", "*", "0"},
 	{"settings", "*", "0"},
-	// A code the account used is unlinked, not deleted.
-	{"signup_codes", "id, code_hash, note, created, expires_at, IIF(used_by = :u, NULL, used_by)", "0"},
+	// A code the account used stays spent, by a deleted account.
+	{"signup_codes", "id, code_hash, note, created, expires_at, IIF(used_by = :u, 'deleted', used_by)", "0"},
 }
 
 // rows reads a table's rows matching where, as text, in a stable order.
@@ -394,5 +394,41 @@ func TestDeleteAccountLeavesFilesWhileBlobDeletionPaused(t *testing.T) {
 	}
 	if got := s.fileNames(v); len(got) != 0 {
 		t.Fatalf("files after the sweep: %v", got)
+	}
+}
+
+// A sign-up code stays spent after the account that used it is deleted: it
+// admits nobody else, and the list says a deleted account used it.
+func TestSignupCodeStaysUsedAfterItsAccountIsDeleted(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("admin@example.com")
+	if r := s.do("PATCH", "/admin/settings", a.token, map[string]any{"signupMode": "invite"}); r.status != 200 {
+		t.Fatalf("invite mode: %d %s", r.status, r.raw)
+	}
+	id, code := s.newSignupCode(a, map[string]any{"note": "for Sam"})
+	r, sam := s.signupWith("sam@example.com", map[string]any{"signupCode": code})
+	if r.status != 200 {
+		t.Fatalf("sign up with the code: %d %s", r.status, r.raw)
+	}
+	if r := s.deleteAccount(a, sam.userID, sam.email); r.status != 204 {
+		t.Fatalf("delete: %d %s", r.status, r.raw)
+	}
+	for _, email := range []string{"sam@example.com", "eve@example.com"} {
+		if r, _ := s.signupWith(email, map[string]any{"signupCode": code}); r.status != 403 || r.body["error"] != "bad_signup_code" {
+			t.Fatalf("code reused by %s: %d %s", email, r.status, r.raw)
+		}
+	}
+	list := s.do("GET", "/admin/signup-codes", a.token, nil)
+	var codes []map[string]any
+	if err := jsonUnmarshal(list.raw, &codes); err != nil || list.status != 200 || len(codes) != 1 {
+		t.Fatalf("list: %d %s", list.status, list.raw)
+	}
+	if c := codes[0]; c["id"] != id || c["usedBy"] != "deleted" || c["usedByDeleted"] != true {
+		t.Fatalf("listed: %v", c)
+	}
+	// A fresh code still admits the email again.
+	_, fresh := s.newSignupCode(a, map[string]any{})
+	if r, _ := s.signupWith("sam@example.com", map[string]any{"signupCode": fresh}); r.status != 200 {
+		t.Fatalf("sign up again with a new code: %d %s", r.status, r.raw)
 	}
 }
