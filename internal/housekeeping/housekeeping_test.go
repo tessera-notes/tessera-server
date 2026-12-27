@@ -306,6 +306,21 @@ func TestTombstoneKeptForever(t *testing.T) {
 	if f.onDisk(old) || f.count(`SELECT COUNT(*) FROM blobs WHERE id = ?`, old) != 0 || f.owned() != 0 {
 		t.Fatalf("blob of the deleted file stayed")
 	}
+	// The deleted-files list hides tombstones older than the retention
+	// period; the change log still has them.
+	svc := vaults.New(f.st, f.disk, 1<<20, func() (int64, error) { return 0, nil }, func() (time.Duration, error) { return retention, nil })
+	list, err := svc.Deleted(f.vault, f.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].FileID != fresh || list[1].FileID != again {
+		t.Fatalf("deleted list: %+v", list)
+	}
+	// Nor does a longer period bring back one with nothing left to restore.
+	svc = vaults.New(f.st, f.disk, 1<<20, func() (int64, error) { return 0, nil }, func() (time.Duration, error) { return 10 * 365 * day, nil })
+	if list, err = svc.Deleted(f.vault, f.owner); err != nil || len(list) != 2 || list[0].FileID != fresh || list[1].FileID != again {
+		t.Fatalf("deleted list with a longer period: %+v %v", list, err)
+	}
 	// Years later the tombstone and the files row are still there.
 	for i := 0; i < 2; i++ {
 		f.run(f.now.Add(10 * 365 * day))
@@ -319,15 +334,9 @@ func TestTombstoneKeptForever(t *testing.T) {
 	if n := f.count(`SELECT version FROM files WHERE vault_id = ? AND file_id = ?`, f.vault, gone); n != 3 {
 		t.Fatalf("files row: %d", n)
 	}
-	// The deleted-files list hides tombstones older than the retention
-	// period; the change log still has them.
-	svc := vaults.New(f.st, f.disk, 1<<20, func() (int64, error) { return 0, nil }, func() (time.Duration, error) { return retention, nil })
-	list, err := svc.Deleted(f.vault, f.owner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(list) != 2 || list[0].FileID != fresh || list[1].FileID != again {
-		t.Fatalf("deleted list: %+v", list)
+	// With every earlier version pruned, the list offers nothing.
+	if list, err = svc.Deleted(f.vault, f.owner); err != nil || len(list) != 0 {
+		t.Fatalf("deleted list with nothing left: %+v %v", list, err)
 	}
 }
 

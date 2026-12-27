@@ -298,9 +298,10 @@ type DeletedFile struct {
 }
 
 // Deleted lists the files whose current version is a deletion younger than
-// the deleted-files retention period, with the seq of the deleting change, ordered by seq.
-// Older tombstones stay in the change log, but housekeeping may have pruned
-// what they replaced, so they are not offered for restoring.
+// the deleted-files retention period, with the seq of the deleting change,
+// ordered by seq. Older tombstones stay in the change log, but housekeeping
+// may have pruned what they replaced, so they are not offered for restoring.
+// Nor is one with no earlier content left, as after the period was raised.
 func (s *Service) Deleted(vaultID, userID string) ([]DeletedFile, error) {
 	if _, err := s.Role(vaultID, userID); err != nil {
 		return nil, err
@@ -313,7 +314,9 @@ func (s *Service) Deleted(vaultID, userID string) ([]DeletedFile, error) {
 	if keep > 0 {
 		since = store.Now() - keep.Milliseconds()
 	}
-	rows, err := s.st.DB.Query(`SELECT f.file_id, f.version, c.seq FROM files f JOIN changes c ON c.vault_id = f.vault_id AND c.file_id = f.file_id AND c.version = f.version WHERE f.vault_id = ? AND c.deleted = 1 AND c.time >= ? ORDER BY c.seq`, vaultID, since)
+	rows, err := s.st.DB.Query(`SELECT f.file_id, f.version, c.seq FROM files f JOIN changes c ON c.vault_id = f.vault_id AND c.file_id = f.file_id AND c.version = f.version WHERE f.vault_id = ? AND c.deleted = 1 AND c.time >= ?
+			AND EXISTS (SELECT 1 FROM changes p WHERE p.vault_id = f.vault_id AND p.file_id = f.file_id AND p.version < f.version AND p.deleted = 0)
+		ORDER BY c.seq`, vaultID, since)
 	if err != nil {
 		return nil, err
 	}

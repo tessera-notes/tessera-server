@@ -136,23 +136,29 @@ func TestChangesSincePrunedSeq(t *testing.T) {
 
 func TestTombstoneHiddenFromDeletedList(t *testing.T) {
 	s, a, v := setupVault(t)
-	old, recent := b64(16), b64(16)
-	s.commit(a, v, change(old, 0, nil), change(recent, 0, nil))
-	d := change(old, 1, nil)
-	d["deleted"] = true
-	s.commit(a, v, d)
-	s.age(v, 91)
-	d = change(recent, 1, nil)
-	d["deleted"] = true
-	s.commit(a, v, d)
+	old, older, recent := b64(16), b64(16), b64(16)
+	s.commit(a, v, change(old, 0, nil), change(older, 0, nil), change(recent, 0, nil))
+	del := func(file string) {
+		t.Helper()
+		d := change(file, 1, nil)
+		d["deleted"] = true
+		s.commit(a, v, d)
+	}
+	del(old)
+	s.age(v, 40)
+	del(older)
+	s.age(v, 51)
+	del(recent)
+	// Deleted 91, 51 and 0 days ago: past the version retention of 30, the
+	// list still offers what is younger than the deleted retention of 90.
 	var list []map[string]any
 	r := s.do("GET", "/vaults/"+v+"/deleted", a.token, nil)
-	if err := jsonUnmarshal(r.raw, &list); err != nil || len(list) != 1 || list[0]["fileId"] != recent {
+	if err := jsonUnmarshal(r.raw, &list); err != nil || len(list) != 2 || list[0]["fileId"] != older || list[1]["fileId"] != recent {
 		t.Fatalf("deleted: %s", r.raw)
 	}
 	// The hidden tombstone is still in the change log.
 	got, _ := s.changesSince(a, v, 0)
-	if len(got) != 4 {
+	if len(got) != 6 {
 		t.Fatalf("changes: %v", got)
 	}
 }
@@ -295,7 +301,8 @@ func TestHousekeepingPreviewDeletesNothing(t *testing.T) {
 	preview("?retentionDays=30&deletedRetentionDays=30", 1, 1, 20)
 	preview("?deletedRetentionDays=39", 1, 1, 20)
 	preview("?retentionDays=50", 0, 0, 0)
-	for _, q := range []string{"?retentionDays=0", "?retentionDays=x", "?deletedRetentionDays=36501", "?retentionDays=50&deletedRetentionDays=40", "?retentionDays=91"} {
+	preview("?retentionDays=91", 0, 0, 0)
+	for _, q := range []string{"?retentionDays=0", "?retentionDays=x", "?deletedRetentionDays=36501", "?retentionDays=50&deletedRetentionDays=40"} {
 		if r := s.do("GET", "/admin/housekeeping/preview"+q, a.token, nil); r.status != 400 {
 			t.Fatalf("%s: %d %s", q, r.status, r.raw)
 		}

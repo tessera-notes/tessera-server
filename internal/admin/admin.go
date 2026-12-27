@@ -93,7 +93,7 @@ type Settings struct {
 	SignupMode     Value[string] `json:"signupMode"`
 	DefaultQuotaMB Value[int64]  `json:"defaultQuotaMB"`
 	RetentionDays  Value[int]    `json:"retentionDays"`
-	// DeletedRetentionDays is never below RetentionDays.
+	// DeletedRetentionDays is never below RetentionDays (see retention).
 	DeletedRetentionDays Value[int] `json:"deletedRetentionDays"`
 }
 
@@ -106,6 +106,26 @@ func storedDays(stored string, env int) Value[int] {
 		return Value[int]{n, "admin"}
 	}
 	return Value[int]{env, "env"}
+}
+
+// retention is the one rule for the retention values in effect, given the
+// stored ones ("" when unset): each is the stored value, else the
+// environment's, and deleted files are never kept for less time than
+// replaced versions. So a lower deleted value applies again once the other
+// is lowered to it.
+func (s *Service) retention(storedVersions, storedDeleted string) (versions, deleted Value[int]) {
+	versions = storedDays(storedVersions, s.env.RetentionDays)
+	deleted = storedDays(storedDeleted, s.env.DeletedRetentionDays)
+	deleted.Value = max(deleted.Value, versions.Value)
+	return versions, deleted
+}
+
+func (s *Service) storedRetention() (versions, deleted string, err error) {
+	if versions, err = s.st.Setting(KeyRetentionDays); err != nil {
+		return "", "", err
+	}
+	deleted, err = s.st.Setting(KeyDeletedRetentionDays)
+	return versions, deleted, err
 }
 
 func validMode(m string) bool { return m == "open" || m == "invite" || m == "closed" }
@@ -133,19 +153,11 @@ func (s *Service) Settings() (Settings, error) {
 	if n, err := strconv.ParseInt(quota, 10, 64); err == nil && validQuota(n) {
 		out.DefaultQuotaMB = Value[int64]{n, "admin"}
 	}
-	versions, err := s.st.Setting(KeyRetentionDays)
+	versions, deleted, err := s.storedRetention()
 	if err != nil {
 		return Settings{}, err
 	}
-	deleted, err := s.st.Setting(KeyDeletedRetentionDays)
-	if err != nil {
-		return Settings{}, err
-	}
-	out.RetentionDays = storedDays(versions, s.env.RetentionDays)
-	out.DeletedRetentionDays = storedDays(deleted, s.env.DeletedRetentionDays)
-	// The environment may have changed since a value was stored: deleted
-	// files are then kept as long as replaced versions, never less.
-	out.DeletedRetentionDays.Value = max(out.DeletedRetentionDays.Value, out.RetentionDays.Value)
+	out.RetentionDays, out.DeletedRetentionDays = s.retention(versions, deleted)
 	return out, nil
 }
 
@@ -160,6 +172,36 @@ func (s *Service) Periods() (config.Periods, error) {
 		return config.Periods{}, err
 	}
 	return config.Periods{Versions: Days(set.RetentionDays.Value), Deleted: Days(set.DeletedRetentionDays.Value)}, nil
+}
+
+// PreviewPeriods are the periods that setting these values (nil: unchanged)
+// would put in effect, under the rules of UpdateSettings.
+func (s *Service) PreviewPeriods(versions, deleted *int) (config.Periods, error) {
+	storedVersions, storedDeleted, err := s.storedRetention()
+	if err != nil {
+		return config.Periods{}, err
+	}
+	if versions != nil {
+		storedVersions = strconv.Itoa(*versions)
+	}
+	if deleted != nil {
+		storedDeleted = strconv.Itoa(*deleted)
+	}
+	v, d := s.retention(storedVersions, storedDeleted)
+	if deleted != nil && *deleted < v.Value {
+		return config.Periods{}, ErrBadRequest
+	}
+	keep := config.Periods{Versions: Days(v.Value), Deleted: Days(d.Value)}
+	// The test-only override stands in for the values not given.
+	if override := time.Duration(s.env.RetentionSeconds) * time.Second; override > 0 {
+		if versions == nil {
+			keep.Versions = override
+		}
+		if deleted == nil {
+			keep.Deleted = max(override, keep.Versions)
+		}
+	}
+	return keep, nil
 }
 
 // Days is a retention period of n days.
@@ -212,7 +254,8 @@ type SettingsInput struct {
 	SignupMode     Optional[string] `json:"signupMode"`
 	DefaultQuotaMB Optional[int64]  `json:"defaultQuotaMB"`
 	RetentionDays  Optional[int]    `json:"retentionDays"`
-	// DeletedRetentionDays may not be set below RetentionDays.
+	// DeletedRetentionDays may not be set below the retention of versions in
+	// effect. Raising RetentionDays past it carries it along.
 	DeletedRetentionDays Optional[int] `json:"deletedRetentionDays"`
 }
 
@@ -241,18 +284,13 @@ func (s *Service) UpdateSettings(ctx context.Context, in SettingsInput) (Setting
 	if err := setTx(tx, KeyDeletedRetentionDays, in.DeletedRetentionDays, strconv.Itoa); err != nil {
 		return Settings{}, err
 	}
-	// Judged on the values the change leaves in effect, so handing one back
-	// to the environment obeys the rule too.
-	if in.RetentionDays.Set || in.DeletedRetentionDays.Set {
-		versions, err := daysTx(tx, KeyRetentionDays, s.env.RetentionDays)
+	// An explicit value is judged against what the change leaves in effect.
+	if d := in.DeletedRetentionDays; d.Set && !d.Null {
+		storedVersions, err := settingTx(tx, KeyRetentionDays)
 		if err != nil {
 			return Settings{}, err
 		}
-		deleted, err := daysTx(tx, KeyDeletedRetentionDays, s.env.DeletedRetentionDays)
-		if err != nil {
-			return Settings{}, err
-		}
-		if deleted < versions {
+		if versions, _ := s.retention(storedVersions, ""); d.Value < versions.Value {
 			return Settings{}, ErrBadRequest
 		}
 	}
@@ -262,12 +300,14 @@ func (s *Service) UpdateSettings(ctx context.Context, in SettingsInput) (Setting
 	return s.Settings()
 }
 
-func daysTx(tx *sql.Tx, key string, env int) (int, error) {
+// settingTx is a stored setting, "" when unset.
+func settingTx(tx *sql.Tx, key string) (string, error) {
 	var v string
-	if err := tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
+	err := tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
 	}
-	return storedDays(v, env).Value, nil
+	return v, err
 }
 
 func setTx[T any](tx *sql.Tx, key string, o Optional[T], format func(T) string) error {

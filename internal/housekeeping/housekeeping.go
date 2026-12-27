@@ -128,35 +128,23 @@ func MakePreview(ctx context.Context, st *store.Store, now time.Time, keep confi
 		return p, err
 	}
 	defer tx.Rollback()
-	rows, err := selectVersions(tx, now, keep, "", 0, noLimit)
-	if err != nil {
+	// Counted in the database: there may be very many rows.
+	if err := tx.QueryRow(`SELECT COUNT(*) FILTER (WHERE NOT expired),
+			COUNT(DISTINCT CASE WHEN expired THEN vault_id || '/' || file_id END)
+		FROM (`+versionQuery+`)`, versionArgs(now, keep, "", 0, noLimit)...).Scan(&p.Versions, &p.DeletedFiles); err != nil {
 		return p, err
 	}
-	deleted := map[[2]string]bool{}
-	for _, x := range rows {
-		if x.expired {
-			deleted[[2]string{x.vault, x.file}] = true
-		} else {
-			p.Versions++
-		}
-	}
-	p.DeletedFiles = len(deleted)
 	paused, err := blobsPaused(tx, now)
 	if err != nil || paused {
 		return p, err
 	}
 	// The run prunes rows first, so a blob only those rows name is unused by
 	// the time it looks for blobs.
-	unused, err := selectBlobs(tx, now, "", "", noLimit,
-		`AND (c.vault_id, c.seq) NOT IN (SELECT vault_id, seq FROM (`+versionQuery+`))`,
-		versionArgs(now, keep, "", 0, noLimit)...)
-	if err != nil {
-		return p, err
-	}
-	for _, x := range unused {
-		p.Bytes += x.size
-	}
-	return p, nil
+	args := append(blobArgs(now, "", ""), versionArgs(now, keep, "", 0, noLimit)...)
+	err = tx.QueryRow(`SELECT COALESCE(SUM(size), 0) FROM (`+
+		blobQuery(`AND (c.vault_id, c.seq) NOT IN (SELECT vault_id, seq FROM (`+versionQuery+`))`)+`)`,
+		append(args, noLimit)...).Scan(&p.Bytes)
+	return p, err
 }
 
 // Last returns the report of the latest run, nil when none ran.
@@ -237,7 +225,7 @@ const noLimit = -1
 // which of the deleted files are the only ones selected: all of F's older
 // rows then go, by the same condition while commit times grow with
 // versions.
-const versionQuery = `SELECT c.vault_id, c.seq, c.file_id, t.deleted = 1 AND t.time < ?
+const versionQuery = `SELECT c.vault_id, c.seq, c.file_id, t.deleted = 1 AND t.time < ? AS expired
 	FROM changes c JOIN files f ON f.vault_id = c.vault_id AND f.file_id = c.file_id
 		JOIN changes t ON t.vault_id = f.vault_id AND t.file_id = f.file_id AND t.version = f.version
 	WHERE (c.vault_id, c.seq) > (?, ?)
@@ -340,15 +328,23 @@ type blobRow struct {
 	size      int64
 }
 
-// selectBlobs is the one selection of unused blobs older than a day, for
-// runs and previews. ignore, a condition on the referencing change row c,
-// with its arguments, leaves out references that would not count.
-func selectBlobs(tx *sql.Tx, now time.Time, vault, id string, limit int, ignore string, ignoreArgs ...any) ([]blobRow, error) {
-	args := append([]any{vault, id, now.Add(-blobGrace).UnixMilli()}, ignoreArgs...)
-	rows, err := tx.Query(`SELECT b.vault_id, b.id, b.size FROM blobs b
+// blobQuery is the one selection of unused blobs older than a day, for runs
+// and previews, in (vault, id) order after a given one. Its arguments are
+// blobArgs, those of ignore and the limit. ignore, a condition on the
+// referencing change row c, leaves out references that would not count.
+func blobQuery(ignore string) string {
+	return `SELECT b.vault_id, b.id, b.size FROM blobs b
 		WHERE (b.vault_id, b.id) > (?, ?) AND b.created < ?
-			AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.vault_id = b.vault_id AND c.content_blob_id = b.id `+ignore+`)
-		ORDER BY b.vault_id, b.id LIMIT ?`, append(args, limit)...)
+			AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.vault_id = b.vault_id AND c.content_blob_id = b.id ` + ignore + `)
+		ORDER BY b.vault_id, b.id LIMIT ?`
+}
+
+func blobArgs(now time.Time, vault, id string) []any {
+	return []any{vault, id, now.Add(-blobGrace).UnixMilli()}
+}
+
+func selectBlobs(tx *sql.Tx, now time.Time, vault, id string, limit int) ([]blobRow, error) {
+	rows, err := tx.Query(blobQuery(""), append(blobArgs(now, vault, id), limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -380,7 +376,7 @@ func pruneBlobs(ctx context.Context, db *sql.DB, b blobs.Store, now time.Time, r
 			if paused, err = blobsPaused(tx, now); err != nil || paused {
 				return err
 			}
-			if found, err = selectBlobs(tx, now, vault, id, batch, ""); err != nil {
+			if found, err = selectBlobs(tx, now, vault, id, batch); err != nil {
 				return err
 			}
 			for _, x := range found {

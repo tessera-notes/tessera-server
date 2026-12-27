@@ -130,26 +130,19 @@ func (s *Server) routeAdmin() {
 	}))
 }
 
-// previewPeriods are the periods in effect, with the query's retentionDays
-// and deletedRetentionDays in their place, under the same rules as the
-// settings.
+// previewPeriods are the periods that the query's retentionDays and
+// deletedRetentionDays would put in effect if set.
 func (s *Server) previewPeriods(q url.Values) (config.Periods, error) {
-	keep, err := s.admin.Periods()
-	if err != nil {
-		return keep, err
-	}
-	for name, period := range map[string]*time.Duration{"retentionDays": &keep.Versions, "deletedRetentionDays": &keep.Deleted} {
+	var versions, deleted *int
+	for name, value := range map[string]**int{"retentionDays": &versions, "deletedRetentionDays": &deleted} {
 		if !q.Has(name) {
 			continue
 		}
 		n, err := strconv.Atoi(q.Get(name))
 		if err != nil || n < 1 || n > config.MaxRetentionDays {
-			return keep, admin.ErrBadRequest
+			return config.Periods{}, admin.ErrBadRequest
 		}
-		*period = admin.Days(n)
+		*value = &n
 	}
-	if keep.Deleted < keep.Versions {
-		return keep, admin.ErrBadRequest
-	}
-	return keep, nil
+	return s.admin.PreviewPeriods(versions, deleted)
 }

@@ -266,10 +266,10 @@ func TestRetentionSettingsRules(t *testing.T) {
 	want(20, "env", 90, "env")
 	for _, bad := range []map[string]any{
 		{"retentionDays": 0}, {"retentionDays": 36501}, {"retentionDays": "5"}, {"deletedRetentionDays": 36501},
-		{"deletedRetentionDays": 19}, {"retentionDays": 91},
+		{"deletedRetentionDays": 19},
 		{"retentionDays": 50, "deletedRetentionDays": 49},
 		// A refused change keeps none of the others.
-		{"signupMode": "closed", "retentionDays": 91},
+		{"signupMode": "closed", "deletedRetentionDays": 19},
 	} {
 		patch(bad, 400)
 	}
@@ -279,8 +279,12 @@ func TestRetentionSettingsRules(t *testing.T) {
 	}
 	patch(map[string]any{"retentionDays": 100, "deletedRetentionDays": 100}, 200)
 	want(100, "admin", 100, "admin")
-	// Handing one back to the environment must keep the rule too.
-	patch(map[string]any{"deletedRetentionDays": nil}, 400)
+	// Handed back to the environment, the deleted period still never falls
+	// below that of versions; nor does raising the latter alone.
+	patch(map[string]any{"deletedRetentionDays": nil}, 200)
+	want(100, "admin", 100, "env")
+	patch(map[string]any{"retentionDays": 91}, 200)
+	want(91, "admin", 91, "env")
 	patch(map[string]any{"retentionDays": nil, "deletedRetentionDays": nil}, 200)
 	want(20, "env", 90, "env")
 	patch(map[string]any{"deletedRetentionDays": 20}, 200)
@@ -288,17 +292,51 @@ func TestRetentionSettingsRules(t *testing.T) {
 }
 
 // An environment raised past a stored value never leaves deleted files kept
-// for less than replaced versions, and other settings can still change.
+// for less than replaced versions, and the preview counts what the next run
+// would remove once a change is made.
 func TestStoredRetentionBelowTheEnvironment(t *testing.T) {
 	s := newTestServer(t, func(c *config.Config) { c.RetentionDays, c.DeletedRetentionDays = 60, 90 })
 	a := s.signup("admin@example.com")
+	v := s.createVault(a)
+	file := b64(16)
+	s.commit(a, v, change(file, 0, s.blob(a, v)))
+	del := change(file, 1, nil)
+	del["deleted"] = true
+	s.commit(a, v, del)
+	s.age(v, 45)
 	if err := s.store.SetSetting(admin.KeyDeletedRetentionDays, "40"); err != nil {
 		t.Fatal(err)
 	}
-	r := s.do("PATCH", "/admin/settings", a.token, map[string]any{"signupMode": "closed"})
-	d, _ := r.body["deletedRetentionDays"].(map[string]any)
-	if r.status != 200 || d["value"] != 60.0 || d["source"] != "admin" {
-		t.Fatalf("settings: %d %s", r.status, r.raw)
+	deletedDays := func(method string, body any, days float64) {
+		t.Helper()
+		r := s.do(method, "/admin/settings", a.token, body)
+		d, _ := r.body["deletedRetentionDays"].(map[string]any)
+		if r.status != 200 || d["value"] != days || d["source"] != "admin" {
+			t.Fatalf("%s %v: %d %s", method, body, r.status, r.raw)
+		}
+	}
+	preview := func(query string, deletedFiles float64) {
+		t.Helper()
+		r := s.do("GET", "/admin/housekeeping/preview"+query, a.token, nil)
+		if r.status != 200 || r.body["deletedFiles"] != deletedFiles {
+			t.Fatalf("preview %q: %d %s", query, r.status, r.raw)
+		}
+	}
+	deletedDays("GET", nil, 60)
+	deletedDays("PATCH", map[string]any{"signupMode": "closed"}, 60)
+	preview("", 0)
+	// Lowering the version period lets the stored 40 apply again, and the
+	// preview says so beforehand.
+	preview("?retentionDays=50", 0)
+	deletedDays("PATCH", map[string]any{"retentionDays": 50}, 50)
+	preview("", 0)
+	preview("?retentionDays=30", 1)
+	if r := s.do("GET", "/admin/housekeeping/preview?retentionDays=50&deletedRetentionDays=40", a.token, nil); r.status != 400 {
+		t.Fatalf("explicit value below the versions': %d %s", r.status, r.raw)
+	}
+	deletedDays("PATCH", map[string]any{"retentionDays": 30}, 40)
+	if r := s.do("POST", "/admin/housekeeping", a.token, nil); r.status != 200 || r.body["tombstones"] != 1.0 {
+		t.Fatalf("run: %d %s", r.status, r.raw)
 	}
 }
 
