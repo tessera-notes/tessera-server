@@ -18,15 +18,27 @@ services:
       TESSERA_TRUSTED_PROXIES: ${TESSERA_NET:-10.213.86}.0/24
     volumes:
       - data:/data
+    networks:
+      default:
+        # A name of its own, so a proxy on several networks never reaches
+        # another project's "server".
+        aliases:
+          - tessera-server
 
   tailscale:
     image: tailscale/tailscale:v1.106.6
     restart: unless-stopped
     depends_on:
       - server
+    # TS_AUTHKEY, the auth key, comes from tailscale.env beside this file
+    # (or the file TS_AUTHKEY_FILE names), or else from .env. It is needed
+    # for the first start only; the login is kept in the volume.
+    env_file:
+      - path: .env
+        required: false
+      - path: ${TS_AUTHKEY_FILE:-tailscale.env}
+        required: false
     environment:
-      # Needed for the first start only; the login is kept in the volume.
-      TS_AUTHKEY: ${TS_AUTHKEY:-}
       TS_AUTH_ONCE: "true"
       TS_HOSTNAME: ${TESSERA_TS_NAME:-tessera}
       TS_STATE_DIR: /var/lib/tailscale

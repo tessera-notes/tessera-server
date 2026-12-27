@@ -3,13 +3,17 @@ EMDASH := $(shell printf '\342\200\224')
 
 PLATFORMS ?= linux/amd64,linux/arm64
 BUILDER ?= tessera-check
-CHECK_PORT ?= 8484
+# The image the builder runs, removed again afterwards unless it was here
+# before.
+BUILDKIT_IMAGE ?= moby/buildkit:buildx-stable-1
+# Not 8484, which a real deployment of recipe (c) uses.
+CHECK_PORT ?= 8494
 CHECK_NET ?= 10.213.87
 # A separate project, so that a real deployment on this machine is not touched.
 CHECK_COMPOSE := TESSERA_PORT=$(CHECK_PORT) TESSERA_NET=$(CHECK_NET) \
 	docker compose --env-file /dev/null -p tessera-check -f deploy/compose.proxy.yml
 
-CREATE_BUILDER = docker buildx inspect $(BUILDER) >/dev/null 2>&1 || docker buildx create --name $(BUILDER) --driver docker-container
+CREATE_BUILDER = docker buildx inspect $(BUILDER) >/dev/null 2>&1 || docker buildx create --name $(BUILDER) --driver docker-container --driver-opt image=$(BUILDKIT_IMAGE)
 BUILD_IMAGE = docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) --output type=cacheonly .
 
 .PHONY: test lint check build docker-build docker-check
@@ -33,9 +37,11 @@ docker-build:
 	$(BUILD_IMAGE)
 
 # Also runs the proxy recipe and asks for its health. The containers, their
-# data and the builder are removed afterwards, also when a step fails.
+# data, the builder with its cache and the builder's image are removed
+# afterwards, also when a step fails. The image stays if it was here before.
 docker-check:
-	@trap '$(CHECK_COMPOSE) down -v --rmi local; docker buildx rm $(BUILDER)' EXIT; \
+	@had_buildkit=$$(docker image inspect $(BUILDKIT_IMAGE) >/dev/null 2>&1 && echo yes); \
+	trap '$(CHECK_COMPOSE) down -v --rmi local; docker buildx rm $(BUILDER); test -n "$$had_buildkit" || docker image rm $(BUILDKIT_IMAGE)' EXIT; \
 	set -e; \
 	$(CREATE_BUILDER); \
 	$(BUILD_IMAGE); \

@@ -20,6 +20,12 @@ services:
       - "127.0.0.1:${TESSERA_PORT:-8484}:8484"
     volumes:
       - data:/data
+    networks:
+      default:
+        # A name of its own, so a proxy on several networks never reaches
+        # another project's "server".
+        aliases:
+          - tessera-server
 
 networks:
   default:

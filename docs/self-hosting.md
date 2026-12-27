@@ -50,7 +50,7 @@ Set the choice in `.env` with the `COMPOSE_FILE` line, so that plain `docker com
 
 1. Create a DNS record (A, and AAAA if you have IPv6) for a name such as `sync.example.com` pointing at the machine.
 
-   An AAAA record needs IPv6 in Docker too: without it, all IPv6 visitors look like one address to the server and share one limit on failed logins, so one attacker could lock the others out. Docker 27 and newer (`docker version`) need no extra setup. On older versions, put this in `/etc/docker/daemon.json` (add to what is there) and run `sudo systemctl restart docker`, which also restarts your other containers:
+   The recipe uses IPv4 only. An AAAA record needs IPv6 in Docker too, and the IPv6 addition in step 3: without them, all IPv6 visitors look like one address to the server and share one limit on failed logins, so one attacker could lock the others out. Docker 27 and newer (`docker version`) need no extra setup. On older versions, put this in `/etc/docker/daemon.json` (add to what is there) and run `sudo systemctl restart docker`, which also restarts your other containers:
    ```json
    {
      "ipv6": true,
@@ -66,6 +66,10 @@ Set the choice in `.env` with the `COMPOSE_FILE` line, so that plain `docker com
    COMPOSE_FILE=compose.caddy.yml
    TESSERA_DOMAIN=sync.example.com
    ```
+   With an AAAA record, and IPv6 enabled in Docker, add the IPv6 file instead (it needs Docker Compose 2.24 or newer):
+   ```
+   COMPOSE_FILE=compose.caddy.yml:compose.caddy-ipv6.yml
+   ```
 4. Start it:
    ```sh
    docker compose up -d --build
@@ -79,16 +83,25 @@ Nothing is opened to the internet. Everyone who syncs needs Tailscale on their d
 
 1. In the Tailscale admin console, on the DNS page, turn on **MagicDNS** and **HTTPS Certificates**.
 2. Under Settings, Keys, generate an **auth key**.
-3. In `.env`:
+3. Keep the key in a file only you can read, `tailscale.env` in this folder:
+   ```sh
+   install -m 600 /dev/null tailscale.env
+   nano tailscale.env
+   ```
+   and put this one line in it:
+   ```
+   TS_AUTHKEY=tskey-auth-...
+   ```
+   (To keep the file elsewhere, set `TS_AUTHKEY_FILE` in `.env` to its full path. The line can also go in `.env` itself; then run `chmod 600 .env`.) This needs Docker Compose 2.24 or newer. In `.env`:
    ```
    COMPOSE_FILE=compose.tailscale.yml
-   TS_AUTHKEY=tskey-auth-...
    ```
 4. Start it:
    ```sh
    docker compose up -d --build
    ```
 5. In the admin console, on the Machines page, find the new machine (`tessera`) and choose **Disable key expiry**, or it drops off your network after some months.
+6. The key is not needed again, since the login is kept. You can delete `tailscale.env` and revoke the key in the admin console.
 
 The server's address in the app is `https://tessera.<your-tailnet>.ts.net` (the Machines page shows the full name). The first request can take a little while, because the certificate is fetched then. For friends outside your tailnet, use **Share** on that machine. To check what Tailscale is doing: `docker compose logs tailscale`.
 
@@ -147,7 +160,38 @@ server {
 }
 ```
 
-**If your proxy itself runs in Docker**, `127.0.0.1` inside it is not the machine. Connect its container to Tessera's network with `docker network connect tessera_default <proxy-container>` (add it to the proxy's own compose file to make that permanent), proxy to `server:8484`, and set `TESSERA_TRUSTED_PROXIES=10.213.85.0/24` in `.env`.
+**If your proxy itself runs in Docker**, `127.0.0.1` inside it is not the machine. Let the server join the proxy's Docker network instead, with a second compose file. Find the network's name and range:
+
+```sh
+docker inspect <proxy-container> --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}'
+docker network inspect <network> --format '{{range .IPAM.Config}}{{.Subnet}} {{end}}'
+```
+
+Then create `compose.local.yml` in this folder, with your network's name (here `caddy`) and range (here `172.30.0.0/24`):
+
+```yaml
+services:
+  server:
+    environment:
+      TESSERA_TRUSTED_PROXIES: 172.30.0.0/24
+    networks:
+      default: {}
+      caddy:
+        aliases:
+          - tessera-server
+
+networks:
+  caddy:
+    external: true
+```
+
+and use both files, in `.env`:
+
+```
+COMPOSE_FILE=compose.proxy.yml:compose.local.yml
+```
+
+Run `docker compose up -d`, and point the proxy at `tessera-server:8484`, for Caddy `reverse_proxy tessera-server:8484`. The name `tessera-server` is the server's own on that network, so it never reaches another project's container. `TESSERA_TRUSTED_PROXIES` here replaces the recipe's own list, so name the whole range, or only the proxy's address (`/32`) if it is fixed. Every container on that network can then report client addresses, so keep only proxies there. If the network has IPv6, add its IPv6 range to the list too (comma separated); if your proxy gets IPv6 visitors but its network has no IPv6, they all look like one address (see recipe (a)).
 
 The server limits failed logins per client address. It only believes the address your proxy reports if the proxy is listed in `TESSERA_TRUSTED_PROXIES`. The recipes set this for you. If it is wrong, everyone shares one limit.
 
@@ -292,4 +336,4 @@ The Tailscale image is pinned to one version in `compose.tailscale.yml`, so it c
 - **Is it up?** Open `https://your-address/api/v1/health` in a browser.
 - **Metrics:** off by default. If you set `TESSERA_METRICS`, **never publish that port**: it has no password. Keep it on the Docker network or on a private interface.
 - **Retention:** `TESSERA_RETENTION_DAYS` (default 30) is how long replaced and deleted file versions are kept. `TESSERA_RETENTION_SECONDS` is a test-only setting for automated tests that replaces it with seconds; the server warns when it is set. Never set it on a real server.
-- **Network clash:** if Docker reports that the pool overlaps another network, set `TESSERA_NET` in `.env` to another unused range, such as `10.99.1`. In the Docker-proxy setup above, use the same range in `TESSERA_TRUSTED_PROXIES`.
+- **Network clash:** if Docker reports that the pool overlaps another network, set `TESSERA_NET` in `.env` to another unused range, such as `10.99.1`.

@@ -5,7 +5,7 @@
   "Web": {
     "${TS_CERT_DOMAIN}:443": {
       "Handlers": {
-        "/": { "Proxy": "http://server:8484" }
+        "/": { "Proxy": "http://tessera-server:8484" }
       }
     }
   }
