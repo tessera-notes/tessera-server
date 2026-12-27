@@ -81,6 +81,39 @@ func TestReplaceRecoveryRefusedWhenPasswordChangesDuringVerification(t *testing.
 	}
 }
 
+// Words replaced while a confirmation of the old ones is being checked must
+// not be marked as saved.
+func TestConfirmRecoveryRefusedWhenWordsChangeDuringVerification(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "tessera.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := st.DB.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	words := make([]byte, 32)
+	exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, created) VALUES ('u', 'a@example.com', '', '{}', '', '', '', '', '', ?, 0)`, secret.Hash(words))
+	s := New(st, func() string { return "open" })
+	replaced := secret.Hash([]byte("new words"))
+	s.afterVerify = func() { exec(`UPDATE users SET recovery_auth_hash = ?`, replaced) }
+
+	err = s.ConfirmRecovery(context.Background(), Session{UserID: "u"}, base64.RawURLEncoding.EncodeToString(words))
+	if !errors.Is(err, ErrRecoveryChanged) {
+		t.Fatalf("confirm replaced words: %v", err)
+	}
+	var confirmed bool
+	if err := st.DB.QueryRow(`SELECT recovery_confirmed_at IS NOT NULL FROM users`).Scan(&confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if confirmed {
+		t.Fatal("marked as saved")
+	}
+}
+
 func signupInput(email string) SignupInput {
 	b := func(n int) string { return base64.RawURLEncoding.EncodeToString(make([]byte, n)) }
 	return SignupInput{

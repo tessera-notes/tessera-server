@@ -13,8 +13,8 @@ func (s *testServer) confirmed(token string) bool {
 	return v
 }
 
-func (s *testServer) confirmRecovery(token string) resp {
-	return s.do("POST", "/auth/recovery/confirm", token, nil)
+func (s *testServer) confirmRecovery(token, recoveryAuth string) resp {
+	return s.do("POST", "/auth/recovery/confirm", token, map[string]any{"recoveryAuth": recoveryAuth})
 }
 
 func (s *testServer) replaceRecovery(token string, body map[string]any) resp {
@@ -37,16 +37,30 @@ func (s *testServer) recoveryCopies(id string) (c [4]string) {
 
 func TestRecoveryConfirm(t *testing.T) {
 	s := newTestServer(t)
-	a := s.signup("a@example.com")
-	b := s.signup("b@example.com")
+	a := s.signupRecoverable("a@example.com")
+	b := s.signupRecoverable("b@example.com")
 	if s.confirmed(a.token) {
 		t.Fatal("confirmed at sign-up")
 	}
-	if r := s.confirmRecovery(""); r.status != 401 {
+	if r := s.confirmRecovery("", a.recoveryAuth); r.status != 401 {
 		t.Fatalf("confirm without a session: %d %s", r.status, r.raw)
 	}
+	for _, bad := range []string{"", b64(31), "not base64!"} {
+		if r := s.confirmRecovery(a.token, bad); r.status != 400 {
+			t.Fatalf("confirm %q: %d %s", bad, r.status, r.raw)
+		}
+	}
+	// Words of another account, or any others, are not this account's.
+	for _, other := range []string{b.recoveryAuth, b64(32)} {
+		if r := s.confirmRecovery(a.token, other); r.status != 409 || r.body["error"] != "recovery_changed" {
+			t.Fatalf("confirm other words: %d %s", r.status, r.raw)
+		}
+	}
+	if s.confirmed(a.token) {
+		t.Fatal("a refused confirmation was recorded")
+	}
 	for range 2 {
-		if r := s.confirmRecovery(a.token); r.status != 204 {
+		if r := s.confirmRecovery(a.token, a.recoveryAuth); r.status != 204 {
 			t.Fatalf("confirm: %d %s", r.status, r.raw)
 		}
 	}
@@ -56,7 +70,7 @@ func TestRecoveryConfirm(t *testing.T) {
 
 	// A key replacement makes new words, which nobody has saved yet.
 	newKey := b64(32)
-	if r := s.do("POST", "/auth/keys", a.token, keysBody(a, newKey)); r.status != 204 {
+	if r := s.do("POST", "/auth/keys", a.token, keysBody(a.account, newKey)); r.status != 204 {
 		t.Fatalf("replace keys: %d %s", r.status, r.raw)
 	}
 	a.authKey = newKey
@@ -64,7 +78,7 @@ func TestRecoveryConfirm(t *testing.T) {
 		t.Fatal("still confirmed after a key replacement")
 	}
 	// Unless the client says they were saved.
-	body := keysBody(a, b64(32))
+	body := keysBody(a.account, b64(32))
 	body["recoveryConfirmed"] = true
 	if r := s.do("POST", "/auth/keys", a.token, body); r.status != 204 {
 		t.Fatalf("replace keys: %d %s", r.status, r.raw)
@@ -82,7 +96,7 @@ func TestRecoveryConfirm(t *testing.T) {
 func TestRecoveryReplaceNeedsPassword(t *testing.T) {
 	s := newTestServer(t)
 	a := s.signupRecoverable("a@example.com")
-	if r := s.confirmRecovery(a.token); r.status != 204 {
+	if r := s.confirmRecovery(a.token, a.recoveryAuth); r.status != 204 {
 		t.Fatalf("confirm: %d %s", r.status, r.raw)
 	}
 	token := s.startToken(a)
@@ -142,7 +156,7 @@ func TestRecoveryReplaceVoidsOldWords(t *testing.T) {
 		return c
 	}
 	before := stored()
-	if r := s.confirmRecovery(a.token); r.status != 204 {
+	if r := s.confirmRecovery(a.token, a.recoveryAuth); r.status != 204 {
 		t.Fatalf("confirm: %d %s", r.status, r.raw)
 	}
 	token := s.startToken(a)
@@ -178,6 +192,13 @@ func TestRecoveryReplaceVoidsOldWords(t *testing.T) {
 	r := s.recoverStart(a.email, body["recoveryAuth"].(string))
 	if r.status != 200 || r.body["encPrivateRecovery"] != body["encPrivateRecovery"] {
 		t.Fatalf("new words: %d %s", r.status, r.raw)
+	}
+	// A device still showing the old words cannot mark the new ones saved.
+	if r := s.confirmRecovery(other, a.recoveryAuth); r.status != 409 || r.body["error"] != "recovery_changed" || s.confirmed(other) {
+		t.Fatalf("confirm replaced words: %d %s", r.status, r.raw)
+	}
+	if r := s.confirmRecovery(a.token, body["recoveryAuth"].(string)); r.status != 204 || !s.confirmed(a.token) {
+		t.Fatalf("confirm new words: %d %s", r.status, r.raw)
 	}
 }
 

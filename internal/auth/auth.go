@@ -39,6 +39,9 @@ var (
 	// ErrAccountDisabled: an admin disabled the account. Only said to
 	// someone who proved they know the password.
 	ErrAccountDisabled = errors.New("account_disabled")
+	// ErrRecoveryChanged: the recovery words being confirmed are not the
+	// account's current ones.
+	ErrRecoveryChanged = errors.New("recovery_changed")
 )
 
 // KDF describes the client's password derivation parameters.
@@ -767,9 +770,33 @@ func confirmedAt(confirmed bool) any {
 	return store.Now()
 }
 
-// ConfirmRecovery records that the caller saved the recovery words.
-func (s *Service) ConfirmRecovery(sess Session) error {
-	_, err := s.st.DB.Exec(`UPDATE users SET recovery_confirmed_at = ? WHERE id = ?`, store.Now(), sess.UserID)
+// ConfirmRecovery records that the caller saved the recovery words that
+// recoveryAuth comes from. ErrRecoveryChanged when they are not the current
+// ones, as after new words were made on another device.
+func (s *Service) ConfirmRecovery(ctx context.Context, sess Session, recoveryAuthB64 string) error {
+	if !decodeLen(recoveryAuthB64, 32) {
+		return ValidationError{"recoveryAuth"}
+	}
+	recovery, _ := base64.RawURLEncoding.DecodeString(recoveryAuthB64)
+	var hash string
+	if err := s.st.DB.QueryRowContext(ctx, `SELECT recovery_auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&hash); err != nil {
+		return err
+	}
+	if !secret.Verify(recovery, hash) {
+		return ErrRecoveryChanged
+	}
+	if s.afterVerify != nil {
+		s.afterVerify()
+	}
+	// The words may have been replaced during the slow check.
+	res, err := s.st.DB.ExecContext(ctx, `UPDATE users SET recovery_confirmed_at = ? WHERE id = ? AND recovery_auth_hash = ?`, store.Now(), sess.UserID, hash)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		err = ErrRecoveryChanged
+	}
 	return err
 }
 
