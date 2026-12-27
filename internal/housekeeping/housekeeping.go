@@ -45,8 +45,7 @@ const (
 
 // Report says what one run removed.
 type Report struct {
-	// Versions counts change rows pruned from files whose newest row is
-	// not a tombstone older than the deleted-files retention period.
+	// Versions counts change rows pruned from files that are not deleted.
 	Versions int `json:"versions"`
 	// Tombstones counts the rows pruned before such a tombstone.
 	Tombstones  int   `json:"tombstones"`
@@ -221,8 +220,9 @@ const noLimit = -1
 // with version v+1, the one that directly replaced it, exists and every row
 // of F up to v+1 is older than F's cutoff, so v was replaced before the
 // retention period began. F's cutoff is that of deleted files when F's
-// newest row is a deletion, else that of versions. The row of F's newest
-// version, the one its files row names, is never selected, so a deleted file
+// newest row is a deletion, else that of versions. A deleted F gives up no
+// row at all until that deletion itself is older than the cutoff, however
+// long ago its versions were replaced. The row of F's newest version, the one its files row names, is never selected, so a deleted file
 // keeps its newest tombstone and its files row.
 //
 // Commit times never go back within a vault, so this is v+1's age. The
@@ -233,14 +233,16 @@ const noLimit = -1
 // beyond its direct successor. A row whose successor is gone (pruned under
 // an earlier rule) has no known replacement time and stays.
 //
-// The last column says F is a deletion older than the deleted-files period:
-// all of F's older rows then go, by the same condition while commit times
-// grow with versions.
+// The last column says F is a deletion older than the deleted-files period,
+// which of the deleted files are the only ones selected: all of F's older
+// rows then go, by the same condition while commit times grow with
+// versions.
 const versionQuery = `SELECT c.vault_id, c.seq, c.file_id, t.deleted = 1 AND t.time < ?
 	FROM changes c JOIN files f ON f.vault_id = c.vault_id AND f.file_id = c.file_id
 		JOIN changes t ON t.vault_id = f.vault_id AND t.file_id = f.file_id AND t.version = f.version
 	WHERE (c.vault_id, c.seq) > (?, ?)
 		AND c.version < f.version
+		AND (t.deleted = 0 OR t.time < ?)
 		AND (SELECT n.time FROM changes n WHERE n.vault_id = c.vault_id AND n.file_id = c.file_id AND n.version = c.version + 1) < IIF(t.deleted, ?, ?)
 		AND (SELECT MAX(p.time) FROM changes p WHERE p.vault_id = c.vault_id AND p.file_id = c.file_id AND p.version <= c.version + 1) < IIF(t.deleted, ?, ?)
 	ORDER BY c.vault_id, c.seq LIMIT ?`
@@ -248,7 +250,7 @@ const versionQuery = `SELECT c.vault_id, c.seq, c.file_id, t.deleted = 1 AND t.t
 // versionArgs are the arguments of versionQuery.
 func versionArgs(now time.Time, keep config.Periods, vault string, seq int64, limit int) []any {
 	versions, deleted := now.Add(-keep.Versions).UnixMilli(), now.Add(-keep.Deleted).UnixMilli()
-	return []any{deleted, vault, seq, deleted, versions, deleted, versions, limit}
+	return []any{deleted, vault, seq, deleted, deleted, versions, deleted, versions, limit}
 }
 
 type versionRow struct {

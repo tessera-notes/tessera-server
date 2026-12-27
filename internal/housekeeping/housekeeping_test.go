@@ -282,7 +282,8 @@ func TestTombstoneKeptForever(t *testing.T) {
 	fresh := ids.New()
 	f.change(fresh, false, nil, 10*day)
 	f.change(fresh, true, nil, 5*day)
-	// Deleted, re-created and deleted again: only the newest counts.
+	// Deleted, re-created and deleted again: only the newest tombstone's
+	// age counts, so every version stays.
 	again := ids.New()
 	f.change(again, false, nil, 300*day)
 	f.change(again, true, nil, 250*day)
@@ -290,7 +291,7 @@ func TestTombstoneKeptForever(t *testing.T) {
 	f.change(again, true, nil, 10*day)
 
 	r := f.run(f.now)
-	if r.Tombstones != 2 || r.Versions != 1 || r.Blobs != 1 || r.BytesFreed != 100 {
+	if r.Tombstones != 2 || r.Versions != 0 || r.Blobs != 1 || r.BytesFreed != 100 {
 		t.Fatalf("report: %+v", r)
 	}
 	if got := f.versions(gone); !same(got, 3) {
@@ -299,7 +300,7 @@ func TestTombstoneKeptForever(t *testing.T) {
 	if got := f.versions(fresh); !same(got, 1, 2) {
 		t.Fatalf("fresh: %v", got)
 	}
-	if got := f.versions(again); !same(got, 2, 3, 4) {
+	if got := f.versions(again); !same(got, 1, 2, 3, 4) {
 		t.Fatalf("again: %v", got)
 	}
 	if f.onDisk(old) || f.count(`SELECT COUNT(*) FROM blobs WHERE id = ?`, old) != 0 || f.owned() != 0 {
@@ -378,6 +379,38 @@ func TestDeletedRetentionKeepsDeletedLonger(t *testing.T) {
 	}
 	if got := f.versions(gone); !same(got, 2) || f.onDisk(content) {
 		t.Fatalf("gone after 90 days: %v", got)
+	}
+}
+
+func TestRecentlyDeletedKeepsEveryVersion(t *testing.T) {
+	f := newFixture(t)
+	keep := config.Periods{Versions: retention, Deleted: 90 * day}
+	first, second := f.blob(10, 200*day), f.blob(20, 100*day)
+	file := ids.New()
+	f.change(file, false, &first, 200*day)
+	f.change(file, false, &second, 100*day)
+	f.change(file, true, nil, day)
+
+	p, err := MakePreview(context.Background(), f.st, f.now, keep)
+	if err != nil || p != (Preview{}) {
+		t.Fatalf("preview: %+v %v", p, err)
+	}
+	r, err := Run(context.Background(), f.st, f.disk, f.now, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Versions != 0 || r.Tombstones != 0 || r.Blobs != 0 {
+		t.Fatalf("report: %+v", r)
+	}
+	if got := f.versions(file); !same(got, 1, 2, 3) || !f.onDisk(first) || !f.onDisk(second) {
+		t.Fatalf("versions: %v", got)
+	}
+	// Once the tombstone itself is past the period, the older rows go.
+	if r, err = Run(context.Background(), f.st, f.disk, f.now.Add(90*day), keep); err != nil || r.Tombstones != 2 {
+		t.Fatalf("later: %+v %v", r, err)
+	}
+	if got := f.versions(file); !same(got, 3) {
+		t.Fatalf("later versions: %v", got)
 	}
 }
 
