@@ -979,11 +979,14 @@ func (s *Service) DeleteDevice(sess Session, id string) error {
 }
 
 // limiter counts failed and in-flight attempts per key in a sliding window.
+// Keys whose window has passed are swept out, at most once a window, so
+// addresses seen once do not pile up.
 type limiter struct {
-	mu     sync.Mutex
-	max    int
-	window time.Duration
-	hits   map[string][]time.Time
+	mu        sync.Mutex
+	max       int
+	window    time.Duration
+	hits      map[string][]time.Time
+	lastSweep time.Time
 }
 
 func newLimiter(max int, window time.Duration) *limiter {
@@ -1010,6 +1013,12 @@ func (l *limiter) reserve(key string) (time.Time, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
+	if now.Sub(l.lastSweep) >= l.window {
+		for k := range l.hits {
+			l.prune(k, now)
+		}
+		l.lastSweep = now
+	}
 	hits := l.prune(key, now)
 	if len(hits) >= l.max {
 		return time.Time{}, false

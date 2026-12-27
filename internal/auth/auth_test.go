@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/tessera-notes/tessera-server/internal/secret"
 	"github.com/tessera-notes/tessera-server/internal/store"
@@ -91,5 +93,22 @@ func TestInviteModeSignupWithoutAValidCodeDoesNoArgon2id(t *testing.T) {
 	before := secret.Runs()
 	if _, _, err := s.Signup(context.Background(), "192.0.2.1", in); !errors.Is(err, ErrBadSignupCode) || secret.Runs() != before {
 		t.Fatalf("a spent code: %v, %d runs", err, secret.Runs()-before)
+	}
+}
+
+func TestLimiterForgetsIdleKeys(t *testing.T) {
+	l := newLimiter(10, 20*time.Millisecond)
+	for i := 0; i < 100; i++ {
+		if _, ok := l.reserve(fmt.Sprint("ip:192.0.2.", i)); !ok {
+			t.Fatal("refused")
+		}
+	}
+	time.Sleep(30 * time.Millisecond)
+	l.reserve("ip:198.51.100.1")
+	l.mu.Lock()
+	n := len(l.hits)
+	l.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d keys kept after their window passed", n)
 	}
 }
