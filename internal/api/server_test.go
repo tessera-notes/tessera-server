@@ -30,12 +30,34 @@ func TestHealth(t *testing.T) {
 		OK        bool   `json:"ok"`
 		Version   string `json:"version"`
 		MaxFileMB int64  `json:"maxFileMB"`
+		// The app's log-in page compares it with the one it synced with,
+		// to tell that the server was restored from a backup.
+		Generation string `json:"generation"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&body); err != nil {
 		t.Fatal(err)
 	}
 	if res.StatusCode != 200 || !body.OK || body.Version == "" || body.MaxFileMB != 200 {
 		t.Fatalf("bad health: %d %+v", res.StatusCode, body)
+	}
+	gen, err := st.Setting(store.KeyGeneration)
+	if err != nil || gen == "" || body.Generation != gen {
+		t.Fatalf("health generation %q, stored %q (%v)", body.Generation, gen, err)
+	}
+	// A restore replaces the generation: health reports the new one.
+	if err := st.SetSetting(store.KeyGeneration, "restored-generation"); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := http.Get(srv.URL + "/api/v1/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res2.Body.Close()
+	var again struct {
+		Generation string `json:"generation"`
+	}
+	if err := json.NewDecoder(res2.Body).Decode(&again); err != nil || again.Generation != "restored-generation" {
+		t.Fatalf("health after a restore: %+v (%v)", again, err)
 	}
 }
 

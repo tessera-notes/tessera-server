@@ -95,8 +95,15 @@ func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
 	s.routeHistory()
 	s.routeAdmin()
 	s.routeBackup()
+	// The generation lets the app's log-in page tell that the server was
+	// restored from a backup since it last synced (no session needed).
 	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version, "maxFileMB": cfg.MaxFileMB})
+		gen, err := st.Setting(store.KeyGeneration)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version, "maxFileMB": cfg.MaxFileMB, "generation": gen})
 	})
 	return s
 }
