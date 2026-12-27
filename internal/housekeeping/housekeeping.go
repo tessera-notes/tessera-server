@@ -143,23 +143,29 @@ func inTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
-// pruneVersions deletes a change row of file F with version v when F has a
-// version w > v and the row of the smallest such w is older than cutoff, so
-// v was replaced before the retention period began. The row of F's newest
-// version, the one its files row names, is never deleted, so a deleted
-// file keeps its newest tombstone and its files row.
+// pruneVersions deletes the change row of file F with version v when F's
+// row with version v+1, the one that directly replaced it, exists and every
+// row of F up to v+1 is older than cutoff, so v was replaced before the
+// retention period began. The row of F's newest version, the one its files
+// row names, is never deleted, so a deleted file keeps its newest tombstone
+// and its files row.
+//
+// Commit times never go back within a vault, so this is v+1's age. The
+// rows below are asked too, for times stamped before that was so under a
+// server clock that went back: v+1 was written after each of them in real
+// time, so it is no older than the youngest. And as a row is never pruned
+// while one below it must stay, none is left to be judged by a version
+// beyond its direct successor. A row whose successor is gone (pruned under
+// an earlier rule) has no known replacement time and stays.
 //
 // The tombstone rule (when F's newest row is a deletion older than the
 // retention period, all of F's older rows go) is the same condition while
-// commit times grow with versions, as they do: each older row was replaced
-// no later than the tombstone was written. Asking every row for its
-// replacement's age keeps a version replaced within the retention period
-// even if the clock ever went back. Rows pruned before such a tombstone are
+// commit times grow with versions. Rows pruned before such a tombstone are
 // counted as tombstone rows.
 //
-// Rows are visited in (vault, seq) order, a batch per transaction. Deleting
-// a row never makes a remaining row deletable before its replacement is old
-// enough, so no second pass is needed.
+// Rows are visited in (vault, seq) order, a batch per transaction. Every
+// row this deletes is older than cutoff, so deleting one never makes a
+// remaining row deletable, and no second pass is needed.
 func pruneVersions(ctx context.Context, db *sql.DB, cutoff int64, r *Report) error {
 	type row struct {
 		vault string
@@ -175,8 +181,9 @@ func pruneVersions(ctx context.Context, db *sql.DB, cutoff int64, r *Report) err
 				FROM changes c JOIN files f ON f.vault_id = c.vault_id AND f.file_id = c.file_id
 				WHERE (c.vault_id, c.seq) > (?, ?)
 					AND c.version < f.version
-					AND (SELECT n.time FROM changes n WHERE n.vault_id = c.vault_id AND n.file_id = c.file_id AND n.version > c.version ORDER BY n.version LIMIT 1) < ?
-				ORDER BY c.vault_id, c.seq LIMIT ?`, cutoff, vault, seq, cutoff, batch)
+					AND (SELECT n.time FROM changes n WHERE n.vault_id = c.vault_id AND n.file_id = c.file_id AND n.version = c.version + 1) < ?
+					AND (SELECT MAX(p.time) FROM changes p WHERE p.vault_id = c.vault_id AND p.file_id = c.file_id AND p.version <= c.version + 1) < ?
+				ORDER BY c.vault_id, c.seq LIMIT ?`, cutoff, vault, seq, cutoff, cutoff, batch)
 			if err != nil {
 				return err
 			}

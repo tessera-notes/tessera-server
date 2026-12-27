@@ -178,8 +178,9 @@ func restore(dataDir, src string, stdout io.Writer) error {
 // signEveryoneOut deletes every session, device and reset token of the
 // database at path, so none revoked since the backup comes back, and the
 // pause the backup was taken under. It starts a new server generation and
-// records each vault's head seq, so devices that synced past the backup
-// learn of the restore. It leaves a single file.
+// adds it to the backup's history of restores with each vault's head seq,
+// so devices that synced past the backup, through this restore or earlier
+// ones, learn of it. It leaves a single file.
 func signEveryoneOut(path string) error {
 	st, err := store.Open(path)
 	if err != nil {
@@ -199,12 +200,15 @@ func signEveryoneOut(path string) error {
 	if _, err := tx.Exec(`DELETE FROM settings WHERE key = ?`, housekeeping.KeyBlobDeletesPausedUntil); err != nil {
 		return err
 	}
-	for _, q := range []string{`DELETE FROM restored_heads`, `INSERT INTO restored_heads (vault_id, head_seq) SELECT id, head_seq FROM vaults`} {
-		if _, err := tx.Exec(q); err != nil {
-			return err
-		}
+	gen := store.NewGeneration()
+	var seq int64
+	if err := tx.QueryRow(`INSERT INTO restores (generation, at) VALUES (?, ?) RETURNING seq`, gen, store.Now()).Scan(&seq); err != nil {
+		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, store.KeyGeneration, store.NewGeneration()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO restore_heads (restore_seq, vault_id, head_seq) SELECT ?, id, head_seq FROM vaults`, seq); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, store.KeyGeneration, gen); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

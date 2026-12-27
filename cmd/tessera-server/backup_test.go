@@ -347,7 +347,7 @@ func TestRestoreStartsANewGeneration(t *testing.T) {
 		t.Fatalf("generation after the restore: %q (was %q)", after, before)
 	}
 	heads := map[string]int64{}
-	rows, err := got.DB.Query(`SELECT vault_id, head_seq FROM restored_heads`)
+	rows, err := got.DB.Query(`SELECT vault_id, head_seq FROM restore_heads WHERE restore_seq = (SELECT MAX(seq) FROM restores)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,6 +362,62 @@ func TestRestoreStartsANewGeneration(t *testing.T) {
 	rows.Close()
 	if len(heads) != 2 || heads["va"] != 7 || heads["vb"] != 0 {
 		t.Fatalf("restored heads: %v", heads)
+	}
+}
+
+func TestRestoreKeepsHistory(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TESSERA_DATA_DIR", dir)
+	db := filepath.Join(dir, "tessera.db")
+	st := openStore(t, db)
+	addUser(t, st, "alice")
+	exec(t, st, `INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES ('va', 'alice', '', 7, 1)`)
+	first, _ := st.Setting("server_generation")
+	st.Close()
+	restoreFrom := func() {
+		t.Helper()
+		backup := filepath.Join(t.TempDir(), "backup.db")
+		if code, out := cli("backup", backup); code != 0 {
+			t.Fatalf("backup: %d %s", code, out)
+		}
+		if code, out := cli("restore", backup); code != 0 {
+			t.Fatalf("restore: %d %s", code, out)
+		}
+		removeDatabase(db + ".before-restore")
+	}
+	restoreFrom()
+	st = openStore(t, db)
+	exec(t, st, `UPDATE vaults SET head_seq = 9 WHERE id = 'va'`)
+	exec(t, st, `INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES ('vb', 'alice', '', 2, 1)`)
+	st.Close()
+	restoreFrom()
+
+	got := openStore(t, db)
+	current, _ := got.Setting("server_generation")
+	rows, err := got.DB.Query(`SELECT r.seq, r.generation, r.at, h.vault_id, h.head_seq FROM restores r JOIN restore_heads h ON h.restore_seq = r.seq ORDER BY r.seq, h.vault_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	gens := map[int64]string{}
+	for rows.Next() {
+		var seq, at, head int64
+		var gen, vault string
+		if err := rows.Scan(&seq, &gen, &at, &vault, &head); err != nil {
+			t.Fatal(err)
+		}
+		if at <= 0 {
+			t.Fatalf("restore %d has no time", seq)
+		}
+		gens[seq] = gen
+		lines = append(lines, fmt.Sprintf("%d %s=%d", seq, vault, head))
+	}
+	rows.Close()
+	if fmt.Sprint(lines) != "[1 va=7 2 va=9 2 vb=2]" {
+		t.Fatalf("restore heads: %v", lines)
+	}
+	if len(gens) != 2 || gens[1] == first || gens[2] == gens[1] || gens[2] != current || gens[1] == "" {
+		t.Fatalf("generations: first %q, restores %v, now %q", first, gens, current)
 	}
 }
 

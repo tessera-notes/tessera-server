@@ -217,6 +217,59 @@ func TestPruneReplacedVersions(t *testing.T) {
 	}
 }
 
+func TestPruneJudgesByNextVersion(t *testing.T) {
+	f := newFixture(t)
+	// a: v2 was stamped earlier than v1 by a clock step, so it was
+	// written after v1 in real time, however old its stamp looks.
+	a := ids.New()
+	f.change(a, false, nil, 10*day)
+	f.change(a, false, nil, 40*day)
+	// b: v3 was stamped earlier than v2 by a clock step. Pruning v2 by
+	// its successor's stamp would leave v1 to be judged by v3.
+	b := ids.New()
+	f.change(b, false, nil, 60*day)
+	f.change(b, false, nil, 10*day)
+	f.change(b, false, nil, 40*day)
+	// c: v2 was pruned before this rule, while v1 was kept: nothing says
+	// when v1 was replaced, so it stays.
+	c := ids.New()
+	f.change(c, false, nil, 100*day)
+	f.change(c, false, nil, 95*day)
+	f.change(c, false, nil, 90*day)
+	f.change(c, false, nil, 80*day)
+	f.exec(`DELETE FROM changes WHERE vault_id = ? AND file_id = ? AND version = 2`, f.vault, c)
+
+	for i := 0; i < 2; i++ {
+		f.run(f.now)
+	}
+	for _, w := range []struct {
+		file string
+		want []int64
+	}{{a, []int64{1, 2}}, {b, []int64{1, 2, 3}}, {c, []int64{1, 4}}} {
+		if got := f.versions(w.file); !same(got, w.want...) {
+			t.Fatalf("file %s: %v, want %v", w.file, got, w.want)
+		}
+	}
+	// Still kept the day before the newer stamp is old enough.
+	f.run(f.now.Add(19 * day))
+	if got := f.versions(b); !same(got, 1, 2, 3) {
+		t.Fatalf("b after 19 days: %v", got)
+	}
+	if got := f.versions(a); !same(got, 1, 2) {
+		t.Fatalf("a after 19 days: %v", got)
+	}
+	// Then both go.
+	f.run(f.now.Add(21 * day))
+	for _, w := range []struct {
+		file string
+		want []int64
+	}{{a, []int64{2}}, {b, []int64{3}}, {c, []int64{1, 4}}} {
+		if got := f.versions(w.file); !same(got, w.want...) {
+			t.Fatalf("later file %s: %v, want %v", w.file, got, w.want)
+		}
+	}
+}
+
 func TestTombstoneKeptForever(t *testing.T) {
 	f := newFixture(t)
 	old := f.blob(100, 200*day)

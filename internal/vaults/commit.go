@@ -130,9 +130,16 @@ func (s *Service) commitOne(ctx context.Context, vaultID, userID, deviceID strin
 	if err := tx.QueryRow(`UPDATE vaults SET head_seq = head_seq + 1 WHERE id = ? RETURNING head_seq`, vaultID).Scan(&seq); err != nil {
 		return res, 0, err
 	}
+	// Change times never go back within a vault, also when the server's
+	// clock does, so a version's successor is never stamped before it.
+	var latest int64
+	if err := tx.QueryRow(`SELECT COALESCE(MAX(time), 0) FROM changes WHERE vault_id = ?`, vaultID).Scan(&latest); err != nil {
+		return res, 0, err
+	}
+	at := max(store.Now(), latest)
 	version := current + 1
 	if _, err := tx.Exec(`INSERT INTO changes (vault_id, seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, content_size, device_id, user_id, membership_version, signature, time) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		vaultID, seq, c.FileID, version, c.BaseVersion, c.Epoch, c.Deleted, c.Meta, c.ContentBlobID, size, deviceID, userID, c.MembershipVersion, c.Signature, store.Now()); err != nil {
+		vaultID, seq, c.FileID, version, c.BaseVersion, c.Epoch, c.Deleted, c.Meta, c.ContentBlobID, size, deviceID, userID, c.MembershipVersion, c.Signature, at); err != nil {
 		return res, 0, err
 	}
 	if _, err := tx.Exec(`INSERT INTO files (vault_id, file_id, version) VALUES (?,?,?) ON CONFLICT(vault_id, file_id) DO UPDATE SET version = excluded.version`, vaultID, c.FileID, version); err != nil {
@@ -170,13 +177,25 @@ type ChangesPage struct {
 	// Generation is the server generation, replaced by each restore.
 	Generation string `json:"generation"`
 	// RestoredHead is the vault's head seq when the server was last
-	// restored, nil when the vault has no restore record.
+	// restored, nil when the vault has no record of that restore.
+	RestoredHead *int64 `json:"restoredHead,omitempty"`
+	// Restores lists, oldest first, every restore after the generation
+	// the client named, or every restore when the server does not know it.
+	Restores []Restore `json:"restores"`
+}
+
+// Restore is one restore of the server from a backup.
+type Restore struct {
+	// Generation is the generation the restore started.
+	Generation string `json:"generation"`
+	// RestoredHead is the vault's head seq at the restore, nil when the
+	// vault did not exist then.
 	RestoredHead *int64 `json:"restoredHead,omitempty"`
 }
 
 // Changes returns up to limit changes after since, the vault's head seq and
-// the restore details.
-func (s *Service) Changes(vaultID, userID string, since int64, limit int) (ChangesPage, error) {
+// the restore details, with the restores after sinceGeneration.
+func (s *Service) Changes(vaultID, userID string, since int64, limit int, sinceGeneration string) (ChangesPage, error) {
 	if _, err := s.Role(vaultID, userID); err != nil {
 		return ChangesPage{}, err
 	}
@@ -188,13 +207,37 @@ func (s *Service) Changes(vaultID, userID string, since int64, limit int) (Chang
 	}
 	var page ChangesPage
 	var restored sql.NullInt64
-	if err := s.st.DB.QueryRow(`SELECT v.head_seq, COALESCE((SELECT value FROM settings WHERE key = ?), ''), (SELECT r.head_seq FROM restored_heads r WHERE r.vault_id = v.id) FROM vaults v WHERE v.id = ?`,
+	if err := s.st.DB.QueryRow(`SELECT v.head_seq, COALESCE((SELECT value FROM settings WHERE key = ?), ''),
+			(SELECT h.head_seq FROM restore_heads h WHERE h.vault_id = v.id AND h.restore_seq = (SELECT MAX(seq) FROM restores))
+		FROM vaults v WHERE v.id = ?`,
 		store.KeyGeneration, vaultID).Scan(&page.HeadSeq, &page.Generation, &restored); err != nil {
 		return ChangesPage{}, err
 	}
 	if restored.Valid {
 		page.RestoredHead = &restored.Int64
 	}
+	restores, err := s.st.DB.Query(`SELECT r.generation, h.head_seq FROM restores r LEFT JOIN restore_heads h ON h.restore_seq = r.seq AND h.vault_id = ?
+		WHERE r.seq > COALESCE((SELECT MAX(seq) FROM restores WHERE generation = ?), 0) ORDER BY r.seq`, vaultID, sinceGeneration)
+	if err != nil {
+		return ChangesPage{}, err
+	}
+	defer restores.Close()
+	page.Restores = []Restore{}
+	for restores.Next() {
+		var r Restore
+		var head sql.NullInt64
+		if err := restores.Scan(&r.Generation, &head); err != nil {
+			return ChangesPage{}, err
+		}
+		if head.Valid {
+			r.RestoredHead = &head.Int64
+		}
+		page.Restores = append(page.Restores, r)
+	}
+	if err := restores.Err(); err != nil {
+		return ChangesPage{}, err
+	}
+	restores.Close()
 	rows, err := s.st.DB.Query(`SELECT seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, content_size, device_id, user_id, membership_version, signature, time FROM changes WHERE vault_id = ? AND seq > ? ORDER BY seq LIMIT ?`, vaultID, since, limit)
 	if err != nil {
 		return ChangesPage{}, err

@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -76,5 +78,82 @@ func TestGenerationIsMadeOnceAndKept(t *testing.T) {
 	defer s2.Close()
 	if again, _ := s2.Setting(KeyGeneration); again != g {
 		t.Fatalf("the generation changed on restart: %q then %q", g, again)
+	}
+}
+
+// asBefore008 turns the database back into one made before restores were
+// kept as a history, with restored heads when heads is not empty.
+func asBefore008(t *testing.T, s *Store, heads map[string]int64) {
+	t.Helper()
+	for _, q := range []string{
+		`DROP TABLE restores`,
+		`DROP TABLE restore_heads`,
+		`DROP INDEX changes_time`,
+		`CREATE TABLE restored_heads (vault_id TEXT PRIMARY KEY REFERENCES vaults(id) ON DELETE CASCADE, head_seq INTEGER NOT NULL)`,
+		`DELETE FROM schema_migrations WHERE name = '008_restore_history.sql'`,
+		`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, created) VALUES ('u', 'u@example.com', '', '', '', '', '', '', '', '', 1)`,
+	} {
+		if _, err := s.DB.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	for v, h := range heads {
+		if _, err := s.DB.Exec(`INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES (?, 'u', '', ?, 1)`, v, h+5); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.DB.Exec(`INSERT INTO restored_heads (vault_id, head_seq) VALUES (?, ?)`, v, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMigrationKeepsAnEarlierRestore(t *testing.T) {
+	// Restored before the history was kept: that restore becomes its
+	// first entry, under the current generation.
+	dir := t.TempDir()
+	s, _ := openLogged(t, dir)
+	asBefore008(t, s, map[string]int64{"va": 7, "vb": 0})
+	gen, _ := s.Setting(KeyGeneration)
+	s.Close()
+	s, _ = openLogged(t, dir)
+	defer s.Close()
+	var n, seq, at int64
+	var g string
+	if err := s.DB.QueryRow(`SELECT COUNT(*), MAX(seq), MAX(generation), MAX(at) FROM restores`).Scan(&n, &seq, &g, &at); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 || g != gen || at <= 0 {
+		t.Fatalf("restores: %d %q %d (generation %q)", n, g, at, gen)
+	}
+	rows, err := s.DB.Query(`SELECT vault_id, head_seq FROM restore_heads WHERE restore_seq = ? ORDER BY vault_id`, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for rows.Next() {
+		var v string
+		var h int64
+		if err := rows.Scan(&v, &h); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, v+"="+strconv.FormatInt(h, 10))
+	}
+	rows.Close()
+	if strings.Join(got, " ") != "va=7 vb=0" {
+		t.Fatalf("restore heads: %v", got)
+	}
+	if _, err := s.DB.Exec(`SELECT 1 FROM restored_heads`); err == nil {
+		t.Fatal("the old table is still there")
+	}
+
+	// Never restored: the history stays empty.
+	dir = t.TempDir()
+	s2, _ := openLogged(t, dir)
+	asBefore008(t, s2, nil)
+	s2.Close()
+	s2, _ = openLogged(t, dir)
+	defer s2.Close()
+	if err := s2.DB.QueryRow(`SELECT COUNT(*) FROM restores`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("restores without a restore: %d %v", n, err)
 	}
 }
