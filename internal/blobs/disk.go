@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 // Errors returned by stores.
@@ -21,6 +22,9 @@ type Store interface {
 	Put(vault, id string, r io.Reader, max int64) (int64, error)
 	Open(vault, id string) (io.ReadCloser, error)
 	Delete(vault, id string) error
+	// Walk calls fn for every stored file, including leftovers of uploads
+	// that never finished, with its size and modification time.
+	Walk(fn func(vault, id string, size int64, mod time.Time) error) error
 }
 
 // Disk stores blobs as files under a root folder: <root>/<vault>/<id>.
@@ -83,4 +87,41 @@ func (d *Disk) Delete(vault, id string) error {
 		return nil
 	}
 	return err
+}
+
+// Walk lists <root>/<vault>/<file>; anything else under the root is
+// skipped. A missing root is empty.
+func (d *Disk) Walk(fn func(vault, id string, size int64, mod time.Time) error) error {
+	vaults, err := os.ReadDir(d.root)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, v := range vaults {
+		if !v.IsDir() {
+			continue
+		}
+		files, err := os.ReadDir(filepath.Join(d.root, v.Name()))
+		if err != nil {
+			return err
+		}
+		for _, f := range files {
+			if !f.Type().IsRegular() {
+				continue
+			}
+			info, err := f.Info()
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if err := fn(v.Name(), f.Name(), info.Size(), info.ModTime()); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

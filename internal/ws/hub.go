@@ -24,8 +24,12 @@ const (
 
 // Sub is one subscriber; read notices from C.
 type Sub struct {
-	C      chan Notice
-	vaults map[string]bool
+	C chan Notice
+	// Dropped is closed when the hub drops the subscriber's user; its
+	// connection should then close.
+	Dropped chan struct{}
+	user    string
+	vaults  map[string]bool
 }
 
 // Hub keeps subscribers per vault.
@@ -37,9 +41,9 @@ type Hub struct {
 // NewHub returns an empty hub.
 func NewHub() *Hub { return &Hub{subs: map[*Sub]bool{}} }
 
-// Subscribe registers interest in vaults.
-func (h *Hub) Subscribe(vaults []string) *Sub {
-	s := &Sub{C: make(chan Notice, 64), vaults: map[string]bool{}}
+// Subscribe registers a user's interest in vaults.
+func (h *Hub) Subscribe(userID string, vaults []string) *Sub {
+	s := &Sub{C: make(chan Notice, 64), Dropped: make(chan struct{}), user: userID, vaults: map[string]bool{}}
 	for _, v := range vaults {
 		s.vaults[v] = true
 	}
@@ -63,6 +67,26 @@ func (h *Hub) Unsubscribe(s *Sub) {
 	h.mu.Lock()
 	delete(h.subs, s)
 	h.mu.Unlock()
+}
+
+// Count returns the number of subscribed connections.
+func (h *Hub) Count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.subs)
+}
+
+// DropUser removes every subscription of the user and closes their Dropped
+// channels.
+func (h *Hub) DropUser(userID string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for s := range h.subs {
+		if s.user == userID {
+			delete(h.subs, s)
+			close(s.Dropped)
+		}
+	}
 }
 
 // Publish sends a commit notice to every subscriber of the vault. A

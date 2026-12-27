@@ -1,0 +1,463 @@
+// Package housekeeping deletes what the server no longer needs: versions
+// replaced longer ago than the retention period, blobs no change references,
+// stale invites and expired sign-up codes. It never deletes a file's newest
+// version, a version replaced within the retention period, a deleted file's
+// newest tombstone or its files row, or a blob younger than a day.
+package housekeeping
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/tessera-notes/tessera-server/internal/admin"
+	"github.com/tessera-notes/tessera-server/internal/blobs"
+	"github.com/tessera-notes/tessera-server/internal/store"
+)
+
+// KeyBlobDeletesPausedUntil is the settings key, in unix seconds, until which
+// blob deletion is skipped, so a backup taken through the shared database
+// finds every blob its copy references.
+const KeyBlobDeletesPausedUntil = "blob_deletes_paused_until"
+
+const (
+	// batch is the most rows one transaction deletes, so syncing never
+	// waits long.
+	batch = 500
+	// blobGrace protects an upload whose commit has not landed yet, even
+	// from a slow client that uploads a large batch before committing it.
+	blobGrace = 24 * time.Hour
+	// openInviteGrace is how long an open invite is kept past its expiry.
+	openInviteGrace = 7 * 24 * time.Hour
+	// acceptedInviteGrace is how long an accepted invite waits for the
+	// owner's add.
+	acceptedInviteGrace = 30 * 24 * time.Hour
+)
+
+// Report says what one run removed.
+type Report struct {
+	// Versions counts change rows pruned from files whose newest row is
+	// not a tombstone older than the retention period.
+	Versions int `json:"versions"`
+	// Tombstones counts the rows pruned before such a tombstone.
+	Tombstones  int   `json:"tombstones"`
+	Blobs       int   `json:"blobs"`
+	Invites     int   `json:"invites"`
+	SignupCodes int   `json:"signupCodes"`
+	BytesFreed  int64 `json:"bytesFreed"`
+	// At is when the run started, in unix milliseconds.
+	At int64 `json:"at"`
+}
+
+// mu keeps the daily run and an admin's "clean up now" from overlapping.
+var mu sync.Mutex
+
+// Run removes what the rules allow as of now and stores its report in the
+// settings. Each phase deletes in transactions of at most 500 rows. A file
+// that could not be removed from disk is reported as an error once every
+// phase has run and the report is stored; a later run removes it.
+func Run(ctx context.Context, st *store.Store, b blobs.Store, now time.Time, retention time.Duration) (Report, error) {
+	if retention <= 0 {
+		return Report{}, errors.New("housekeeping: the retention period must be positive")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	r := Report{At: now.UnixMilli()}
+	if err := pruneVersions(ctx, st.DB, now.Add(-retention).UnixMilli(), &r); err != nil {
+		return r, err
+	}
+	diskErrs, err := pruneBlobs(ctx, st.DB, b, now, &r)
+	if err != nil {
+		return r, err
+	}
+	if err := pruneInvites(ctx, st.DB, now, &r); err != nil {
+		return r, err
+	}
+	if err := pruneSignupCodes(ctx, st.DB, now, &r); err != nil {
+		return r, err
+	}
+	if err := inTx(ctx, st.DB, admin.RecountOwned); err != nil {
+		return r, err
+	}
+	j, err := json.Marshal(r)
+	if err != nil {
+		return r, err
+	}
+	if err := st.SetSetting(admin.KeyHousekeepingLast, string(j)); err != nil {
+		return r, err
+	}
+	return r, errors.Join(diskErrs...)
+}
+
+// Last returns the report of the latest run, nil when none ran.
+func Last(st *store.Store) (*Report, error) {
+	v, err := st.Setting(admin.KeyHousekeepingLast)
+	if err != nil || v == "" {
+		return nil, err
+	}
+	var r Report
+	if err := json.Unmarshal([]byte(v), &r); err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+// Loop runs housekeeping at once and then every interval until ctx ends.
+func Loop(ctx context.Context, st *store.Store, b blobs.Store, retention, interval time.Duration, log *slog.Logger) {
+	for {
+		r, err := Run(ctx, st, b, time.Now(), retention)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			log.Error("housekeeping failed", "err", err)
+		} else {
+			log.Info("housekeeping done", "versions", r.Versions, "tombstones", r.Tombstones, "blobs", r.Blobs,
+				"invites", r.Invites, "signupCodes", r.SignupCodes, "bytesFreed", r.BytesFreed)
+		}
+		t := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func inTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// pruneVersions deletes a change row of file F with version v when F has a
+// version w > v and the row of the smallest such w is older than cutoff, so
+// v was replaced before the retention period began. The row of F's newest
+// version, the one its files row names, is never deleted, so a deleted
+// file keeps its newest tombstone and its files row.
+//
+// The tombstone rule (when F's newest row is a deletion older than the
+// retention period, all of F's older rows go) is the same condition while
+// commit times grow with versions, as they do: each older row was replaced
+// no later than the tombstone was written. Asking every row for its
+// replacement's age keeps a version replaced within the retention period
+// even if the clock ever went back. Rows pruned before such a tombstone are
+// counted as tombstone rows.
+//
+// Rows are visited in (vault, seq) order, a batch per transaction. Deleting
+// a row never makes a remaining row deletable before its replacement is old
+// enough, so no second pass is needed.
+func pruneVersions(ctx context.Context, db *sql.DB, cutoff int64, r *Report) error {
+	type row struct {
+		vault string
+		seq   int64
+		tomb  bool
+	}
+	vault, seq := "", int64(0)
+	for {
+		var found []row
+		err := inTx(ctx, db, func(tx *sql.Tx) error {
+			rows, err := tx.Query(`SELECT c.vault_id, c.seq,
+					EXISTS (SELECT 1 FROM changes t WHERE t.vault_id = f.vault_id AND t.file_id = f.file_id AND t.version = f.version AND t.deleted = 1 AND t.time < ?)
+				FROM changes c JOIN files f ON f.vault_id = c.vault_id AND f.file_id = c.file_id
+				WHERE (c.vault_id, c.seq) > (?, ?)
+					AND c.version < f.version
+					AND (SELECT n.time FROM changes n WHERE n.vault_id = c.vault_id AND n.file_id = c.file_id AND n.version > c.version ORDER BY n.version LIMIT 1) < ?
+				ORDER BY c.vault_id, c.seq LIMIT ?`, cutoff, vault, seq, cutoff, batch)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var x row
+				if err := rows.Scan(&x.vault, &x.seq, &x.tomb); err != nil {
+					rows.Close()
+					return err
+				}
+				found = append(found, x)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, x := range found {
+				if _, err := tx.Exec(`DELETE FROM changes WHERE vault_id = ? AND seq = ?`, x.vault, x.seq); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		for _, x := range found {
+			if x.tomb {
+				r.Tombstones++
+			} else {
+				r.Versions++
+			}
+		}
+		if len(found) < batch {
+			return nil
+		}
+		vault, seq = found[len(found)-1].vault, found[len(found)-1].seq
+	}
+}
+
+// blobsPaused reports whether a backup has paused blob deletion.
+func blobsPaused(tx *sql.Tx, now time.Time) (bool, error) {
+	var v string
+	err := tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, KeyBlobDeletesPausedUntil).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	until, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		// A pause that cannot be read is honoured rather than ignored.
+		return true, nil
+	}
+	return until > now.Unix(), nil
+}
+
+// pruneBlobs deletes the blobs no change row references that are older than
+// a day. Each batch deletes the rows and lowers the owners' counters in
+// one transaction; the files are removed from disk after it commits. A
+// crash in between leaves files without rows, which sweepFiles removes on a
+// later run. Disk errors are returned apart from database errors.
+func pruneBlobs(ctx context.Context, db *sql.DB, b blobs.Store, now time.Time, r *Report) ([]error, error) {
+	type row struct {
+		vault, id string
+		size      int64
+	}
+	var diskErrs []error
+	before := now.Add(-blobGrace).UnixMilli()
+	vault, id := "", ""
+	for {
+		var found []row
+		paused := false
+		err := inTx(ctx, db, func(tx *sql.Tx) error {
+			var err error
+			if paused, err = blobsPaused(tx, now); err != nil || paused {
+				return err
+			}
+			rows, err := tx.Query(`SELECT b.vault_id, b.id, b.size FROM blobs b
+				WHERE (b.vault_id, b.id) > (?, ?) AND b.created < ?
+					AND NOT EXISTS (SELECT 1 FROM changes c WHERE c.vault_id = b.vault_id AND c.content_blob_id = b.id)
+				ORDER BY b.vault_id, b.id LIMIT ?`, vault, id, before, batch)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var x row
+				if err := rows.Scan(&x.vault, &x.id, &x.size); err != nil {
+					rows.Close()
+					return err
+				}
+				found = append(found, x)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, x := range found {
+				if _, err := tx.Exec(`DELETE FROM blobs WHERE vault_id = ? AND id = ?`, x.vault, x.id); err != nil {
+					return err
+				}
+				if _, err := tx.Exec(`UPDATE users SET owned_bytes = MAX(owned_bytes - ?, 0) WHERE id = (SELECT owner_id FROM vaults WHERE id = ?)`, x.size, x.vault); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return diskErrs, err
+		}
+		if paused {
+			return diskErrs, nil
+		}
+		for _, x := range found {
+			r.Blobs++
+			r.BytesFreed += x.size
+			if err := b.Delete(x.vault, x.id); err != nil {
+				diskErrs = append(diskErrs, fmt.Errorf("remove blob %s/%s: %w", x.vault, x.id, err))
+			}
+		}
+		if len(found) < batch {
+			break
+		}
+		vault, id = found[len(found)-1].vault, found[len(found)-1].id
+	}
+	errs, err := sweepFiles(ctx, db, b, now)
+	return append(diskErrs, errs...), err
+}
+
+// sweepFiles removes files on disk that have no blobs row and were last
+// written more than a day ago: blobs whose row was deleted before a crash,
+// and uploads that never finished. A younger file may be an upload about to
+// record its row. Each batch checks for the rows and removes the files
+// inside one transaction, so no row can be recorded for a file meanwhile; a
+// file whose row exists is never removed.
+func sweepFiles(ctx context.Context, db *sql.DB, b blobs.Store, now time.Time) ([]error, error) {
+	type file struct{ vault, id string }
+	var diskErrs []error
+	before := now.Add(-blobGrace)
+	var pending []file
+	stop := false
+	flush := func() error {
+		if len(pending) == 0 {
+			return nil
+		}
+		err := inTx(ctx, db, func(tx *sql.Tx) error {
+			paused, err := blobsPaused(tx, now)
+			if err != nil || paused {
+				stop = paused
+				return err
+			}
+			for _, f := range pending {
+				var n int
+				if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs WHERE vault_id = ? AND id = ?`, f.vault, f.id).Scan(&n); err != nil {
+					return err
+				}
+				if n > 0 {
+					continue
+				}
+				if err := b.Delete(f.vault, f.id); err != nil {
+					diskErrs = append(diskErrs, fmt.Errorf("remove file %s/%s: %w", f.vault, f.id, err))
+				}
+			}
+			return nil
+		})
+		pending = pending[:0]
+		return err
+	}
+	err := b.Walk(func(vault, id string, _ int64, mod time.Time) error {
+		if stop || !mod.Before(before) {
+			return nil
+		}
+		pending = append(pending, file{vault, id})
+		if len(pending) >= batch {
+			return flush()
+		}
+		return nil
+	})
+	if err == nil && !stop {
+		err = flush()
+	}
+	return diskErrs, err
+}
+
+// pruneInvites deletes open invites more than 7 days past their expiry, and
+// accepted invites the owner did not add within 30 days of their acceptance
+// together with the pending member and the envelopes it stored. An invite
+// accepted before acceptance times were kept counts from its expiry, which
+// is no earlier than its acceptance.
+func pruneInvites(ctx context.Context, db *sql.DB, now time.Time, r *Report) error {
+	openBefore := now.Add(-openInviteGrace).UnixMilli()
+	for {
+		var n int64
+		err := inTx(ctx, db, func(tx *sql.Tx) error {
+			res, err := tx.Exec(`DELETE FROM invites WHERE id IN (SELECT id FROM invites WHERE status = 'open' AND expires_at < ? LIMIT ?)`, openBefore, batch)
+			if err != nil {
+				return err
+			}
+			n, err = res.RowsAffected()
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		r.Invites += int(n)
+		if n < batch {
+			break
+		}
+	}
+	type row struct {
+		id, vault string
+		user      sql.NullString
+	}
+	acceptedBefore := now.Add(-acceptedInviteGrace).UnixMilli()
+	for {
+		var found []row
+		err := inTx(ctx, db, func(tx *sql.Tx) error {
+			rows, err := tx.Query(`SELECT id, vault_id, accepted_user FROM invites WHERE status = 'accepted' AND COALESCE(accepted_at, expires_at) < ? LIMIT ?`, acceptedBefore, batch)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var x row
+				if err := rows.Scan(&x.id, &x.vault, &x.user); err != nil {
+					rows.Close()
+					return err
+				}
+				found = append(found, x)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			for _, x := range found {
+				if x.user.Valid {
+					res, err := tx.Exec(`DELETE FROM members WHERE vault_id = ? AND user_id = ? AND status = 'pending'`, x.vault, x.user.String)
+					if err != nil {
+						return err
+					}
+					if m, err := res.RowsAffected(); err != nil {
+						return err
+					} else if m > 0 {
+						if _, err := tx.Exec(`DELETE FROM envelopes WHERE vault_id = ? AND user_id = ?`, x.vault, x.user.String); err != nil {
+							return err
+						}
+					}
+				}
+				if _, err := tx.Exec(`DELETE FROM invites WHERE id = ?`, x.id); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		r.Invites += len(found)
+		if len(found) < batch {
+			return nil
+		}
+	}
+}
+
+// pruneSignupCodes deletes sign-up codes past their expiry, used or not.
+func pruneSignupCodes(ctx context.Context, db *sql.DB, now time.Time, r *Report) error {
+	for {
+		var n int64
+		err := inTx(ctx, db, func(tx *sql.Tx) error {
+			res, err := tx.Exec(`DELETE FROM signup_codes WHERE id IN (SELECT id FROM signup_codes WHERE expires_at < ? LIMIT ?)`, now.UnixMilli(), batch)
+			if err != nil {
+				return err
+			}
+			n, err = res.RowsAffected()
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		r.SignupCodes += int(n)
+		if n < batch {
+			return nil
+		}
+	}
+}

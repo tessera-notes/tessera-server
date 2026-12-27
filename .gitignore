@@ -2,3 +2,6 @@ data/
 bin/
 /tessera-server
 *.test
+deploy/.env
+deploy/tailscale.env
+deploy/compose.local.yml

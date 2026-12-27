@@ -1,12 +1,15 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
+	"github.com/coder/websocket/wsjson"
 	"github.com/tessera-notes/tessera-server/internal/config"
 	"github.com/tessera-notes/tessera-server/internal/store"
 )
@@ -34,4 +37,18 @@ func TestHealth(t *testing.T) {
 	if res.StatusCode != 200 || !body.OK || body.Version == "" || body.MaxFileMB != 200 {
 		t.Fatalf("bad health: %d %+v", res.StatusCode, body)
 	}
+}
+
+// Counting requests must not get in the way of the WebSocket upgrade.
+func TestWebSocketWithMetricsOn(t *testing.T) {
+	s := newTestServer(t, func(c *config.Config) { c.Metrics = "127.0.0.1:0" })
+	a := s.signup("a@example.com")
+	v := s.createVault(a)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	c := dialWS(t, ctx, s)
+	if err := wsjson.Write(ctx, c, map[string]any{"auth": a.token}); err != nil {
+		t.Fatal(err)
+	}
+	expectNotice(t, ctx, s, c, a, v)
 }

@@ -36,8 +36,14 @@ func TestSignupModes(t *testing.T) {
 	s := newTestServer(t, func(c *config.Config) { c.SignupMode = "invite" })
 	s.signup("admin@example.com")
 	r := s.do("POST", "/auth/signup", "", signupBody("other@example.com", b64(32), ""))
-	if r.status != 403 || r.body["error"] != "signup_closed" {
+	if r.status != 403 || r.body["error"] != "bad_signup_code" {
 		t.Fatalf("invite mode: %d %s", r.status, r.raw)
+	}
+	c := newTestServer(t, func(c *config.Config) { c.SignupMode = "closed" })
+	c.signup("admin@example.com")
+	r = c.do("POST", "/auth/signup", "", signupBody("other@example.com", b64(32), ""))
+	if r.status != 403 || r.body["error"] != "signup_closed" {
+		t.Fatalf("closed mode: %d %s", r.status, r.raw)
 	}
 	o := newTestServer(t)
 	o.signup("admin@example.com")

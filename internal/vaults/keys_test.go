@@ -19,7 +19,7 @@ func TestKeysIsOneSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	svc := New(st, blobs.NewDisk(filepath.Join(dir, "blobs")), 1<<20)
+	svc := New(st, blobs.NewDisk(filepath.Join(dir, "blobs")), 1<<20, func() (int64, error) { return 0, nil }, 30*24*time.Hour)
 	for _, q := range []string{
 		`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, created) VALUES ('u1','a@x','s','{}','h','b','s','e','r','a',0)`,
 		`INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES ('v1','u1','n',0,0)`,

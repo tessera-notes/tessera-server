@@ -163,35 +163,52 @@ type Change struct {
 	Time              int64   `json:"time"`
 }
 
-// Changes returns up to limit changes after since, and the vault's head seq.
-func (s *Service) Changes(vaultID, userID string, since int64, limit int) ([]Change, int64, error) {
+// ChangesPage is the answer of GET /changes.
+type ChangesPage struct {
+	Changes []Change `json:"changes"`
+	HeadSeq int64    `json:"headSeq"`
+	// Generation is the server generation, replaced by each restore.
+	Generation string `json:"generation"`
+	// RestoredHead is the vault's head seq when the server was last
+	// restored, nil when the vault has no restore record.
+	RestoredHead *int64 `json:"restoredHead,omitempty"`
+}
+
+// Changes returns up to limit changes after since, the vault's head seq and
+// the restore details.
+func (s *Service) Changes(vaultID, userID string, since int64, limit int) (ChangesPage, error) {
 	if _, err := s.Role(vaultID, userID); err != nil {
-		return nil, 0, err
+		return ChangesPage{}, err
 	}
 	if since < 0 || limit < 1 {
-		return nil, 0, ErrBadRequest
+		return ChangesPage{}, ErrBadRequest
 	}
 	if limit > 500 {
 		limit = 500
 	}
-	var head int64
-	if err := s.st.DB.QueryRow(`SELECT head_seq FROM vaults WHERE id = ?`, vaultID).Scan(&head); err != nil {
-		return nil, 0, err
+	var page ChangesPage
+	var restored sql.NullInt64
+	if err := s.st.DB.QueryRow(`SELECT v.head_seq, COALESCE((SELECT value FROM settings WHERE key = ?), ''), (SELECT r.head_seq FROM restored_heads r WHERE r.vault_id = v.id) FROM vaults v WHERE v.id = ?`,
+		store.KeyGeneration, vaultID).Scan(&page.HeadSeq, &page.Generation, &restored); err != nil {
+		return ChangesPage{}, err
+	}
+	if restored.Valid {
+		page.RestoredHead = &restored.Int64
 	}
 	rows, err := s.st.DB.Query(`SELECT seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, content_size, device_id, user_id, membership_version, signature, time FROM changes WHERE vault_id = ? AND seq > ? ORDER BY seq LIMIT ?`, vaultID, since, limit)
 	if err != nil {
-		return nil, 0, err
+		return ChangesPage{}, err
 	}
 	defer rows.Close()
-	out := []Change{}
+	page.Changes = []Change{}
 	for rows.Next() {
 		var c Change
 		if err := rows.Scan(&c.Seq, &c.FileID, &c.Version, &c.BaseVersion, &c.Epoch, &c.Deleted, &c.Meta, &c.ContentBlobID, &c.ContentSize, &c.DeviceID, &c.UserID, &c.MembershipVersion, &c.Signature, &c.Time); err != nil {
-			return nil, 0, err
+			return ChangesPage{}, err
 		}
-		out = append(out, c)
+		page.Changes = append(page.Changes, c)
 	}
-	return out, head, rows.Err()
+	return page, rows.Err()
 }
 
 // MemberVaults filters vault ids to those the user belongs to.
@@ -237,13 +254,19 @@ type DeletedFile struct {
 	Seq     int64  `json:"seq"`
 }
 
-// Deleted lists the files whose current version is a deletion, with the seq
-// of the deleting change, ordered by seq.
+// Deleted lists the files whose current version is a deletion younger than
+// the retention period, with the seq of the deleting change, ordered by seq.
+// Older tombstones stay in the change log, but housekeeping may have pruned
+// what they replaced, so they are not offered for restoring.
 func (s *Service) Deleted(vaultID, userID string) ([]DeletedFile, error) {
 	if _, err := s.Role(vaultID, userID); err != nil {
 		return nil, err
 	}
-	rows, err := s.st.DB.Query(`SELECT f.file_id, f.version, c.seq FROM files f JOIN changes c ON c.vault_id = f.vault_id AND c.file_id = f.file_id AND c.version = f.version WHERE f.vault_id = ? AND c.deleted = 1 ORDER BY c.seq`, vaultID)
+	var since int64
+	if s.retention > 0 {
+		since = store.Now() - s.retention.Milliseconds()
+	}
+	rows, err := s.st.DB.Query(`SELECT f.file_id, f.version, c.seq FROM files f JOIN changes c ON c.vault_id = f.vault_id AND c.file_id = f.file_id AND c.version = f.version WHERE f.vault_id = ? AND c.deleted = 1 AND c.time >= ? ORDER BY c.seq`, vaultID, since)
 	if err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/tessera-notes/tessera-server/internal/blobs"
 	"github.com/tessera-notes/tessera-server/internal/store"
@@ -17,7 +18,7 @@ func TestWritesRecheckPermissionInTransaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	svc := New(st, blobs.NewDisk(filepath.Join(dir, "blobs")), 1<<20)
+	svc := New(st, blobs.NewDisk(filepath.Join(dir, "blobs")), 1<<20, func() (int64, error) { return 0, nil }, 30*24*time.Hour)
 	for _, q := range []string{
 		`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, created) VALUES ('u1','a@x','s','{}','h','b','s','e','r','a',0)`,
 		`INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES ('v1','u1','n',0,0)`,
@@ -36,10 +37,10 @@ func TestWritesRecheckPermissionInTransaction(t *testing.T) {
 	if err != nil || res.OK || res.Error != "forbidden" {
 		t.Fatalf("removed member commit: %+v %v", res, err)
 	}
-	if _, err := svc.PutBlob("v1", "u1", "BBBBBBBBBBBBBBBBBBBBBB", nil); err != ErrNotFound {
+	if _, err := svc.PutBlob("v1", "u1", "BBBBBBBBBBBBBBBBBBBBBB", nil, 0); err != ErrNotFound {
 		t.Fatalf("pre-check should say not found, got %v", err)
 	}
-	if err := svc.recordBlob("v1", "u1", "BBBBBBBBBBBBBBBBBBBBBB", 1); err != ErrForbidden {
+	if err := svc.recordBlob("v1", "u1", "BBBBBBBBBBBBBBBBBBBBBB", 1, 0, quota{}); err != ErrForbidden {
 		t.Fatalf("removed member blob insert: %v", err)
 	}
 }

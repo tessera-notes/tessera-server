@@ -15,7 +15,7 @@ func (s *Server) routeSharing() {
 			Record    json.RawMessage `json:"record"`
 			Signature string          `json:"signature"`
 		}
-		if !readJSON(w, r, &in) {
+		if !readJSONUpTo(w, r, &in, 1<<20) {
 			return
 		}
 		if err := s.vaults.AppendMembership(r.Context(), r.PathValue("id"), session(r).UserID, in.Version, in.Record, in.Signature); err != nil {
@@ -31,7 +31,7 @@ func (s *Server) routeSharing() {
 			Signature string                `json:"signature"`
 			Envelopes []vaults.UserEnvelope `json:"envelopes"`
 		}
-		if !readJSON(w, r, &in) {
+		if !readJSONUpTo(w, r, &in, 1<<20) {
 			return
 		}
 		if err := s.vaults.AppendEpoch(r.Context(), r.PathValue("id"), session(r).UserID, in.Epoch, in.Record, in.Signature, in.Envelopes); err != nil {
@@ -47,7 +47,7 @@ func (s *Server) routeSharing() {
 			Signature string            `json:"signature"`
 			Envelopes []vaults.Envelope `json:"envelopes"`
 		}
-		if !readJSON(w, r, &in) {
+		if !readJSONUpTo(w, r, &in, 1<<20) {
 			return
 		}
 		if err := s.vaults.PutGrant(r.Context(), r.PathValue("id"), session(r).UserID, in.UserID, in.Record, in.Signature, in.Envelopes); err != nil {

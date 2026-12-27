@@ -182,10 +182,17 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 		if err := sameKeys(tx, vaultID, m); err != nil {
 			return err
 		}
+		// The vault's bytes move with it, even over the new owner's quota.
+		var size int64
+		if err := tx.QueryRow(`SELECT COALESCE(SUM(size), 0) FROM blobs WHERE vault_id = ?`, vaultID).Scan(&size); err != nil {
+			return err
+		}
 		for _, q := range []struct {
 			q    string
 			args []any
 		}{
+			{`UPDATE users SET owned_bytes = owned_bytes - ? WHERE id = ?`, []any{size, userID}},
+			{`UPDATE users SET owned_bytes = owned_bytes + ? WHERE id = ?`, []any{size, m.UserID}},
 			{`UPDATE members SET role = 'editor' WHERE vault_id = ? AND user_id = ?`, []any{vaultID, userID}},
 			{`UPDATE members SET role = 'owner' WHERE vault_id = ? AND user_id = ?`, []any{vaultID, m.UserID}},
 			{`UPDATE vaults SET owner_id = ? WHERE id = ?`, []any{m.UserID, vaultID}},

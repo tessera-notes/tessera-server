@@ -1,0 +1,38 @@
+# Recipe (c): for a machine that already has a reverse proxy. The server
+# listens on this machine only. See docs/self-hosting.md.
+name: tessera
+
+services:
+  server:
+    build: ..
+    restart: unless-stopped
+    environment:
+      TESSERA_SIGNUP_MODE: ${TESSERA_SIGNUP_MODE:-}
+      TESSERA_MAX_FILE_MB: ${TESSERA_MAX_FILE_MB:-}
+      TESSERA_RETENTION_DAYS: ${TESSERA_RETENTION_DAYS:-}
+      TESSERA_DEFAULT_QUOTA_MB: ${TESSERA_DEFAULT_QUOTA_MB:-}
+      TESSERA_METRICS: ${TESSERA_METRICS:-}
+      TESSERA_PUBLIC_URL: ${TESSERA_PUBLIC_URL:-}
+      # Who is believed about the client's address. A proxy on this machine
+      # reaches the container from the network's gateway, not from loopback.
+      TESSERA_TRUSTED_PROXIES: ${TESSERA_TRUSTED_PROXIES:-127.0.0.1/32,::1/128,${TESSERA_NET:-10.213.85}.1/32}
+    ports:
+      - "127.0.0.1:${TESSERA_PORT:-8484}:8484"
+    volumes:
+      - data:/data
+    networks:
+      default:
+        # A name of its own, so a proxy on several networks never reaches
+        # another project's "server".
+        aliases:
+          - tessera-server
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${TESSERA_NET:-10.213.85}.0/24
+          gateway: ${TESSERA_NET:-10.213.85}.1
+
+volumes:
+  data:

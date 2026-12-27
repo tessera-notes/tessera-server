@@ -1,0 +1,58 @@
+# Recipe (b): reach the server only over your Tailscale network, with HTTPS
+# from Tailscale. No ports are opened. See docs/self-hosting.md.
+name: tessera
+
+services:
+  server:
+    build: ..
+    restart: unless-stopped
+    environment:
+      TESSERA_SIGNUP_MODE: ${TESSERA_SIGNUP_MODE:-}
+      TESSERA_MAX_FILE_MB: ${TESSERA_MAX_FILE_MB:-}
+      TESSERA_RETENTION_DAYS: ${TESSERA_RETENTION_DAYS:-}
+      TESSERA_DEFAULT_QUOTA_MB: ${TESSERA_DEFAULT_QUOTA_MB:-}
+      TESSERA_METRICS: ${TESSERA_METRICS:-}
+      TESSERA_PUBLIC_URL: ${TESSERA_PUBLIC_URL:-}
+      # The Tailscale container, on this network, is believed about the
+      # client's address, so that rate limits are per person.
+      TESSERA_TRUSTED_PROXIES: ${TESSERA_NET:-10.213.86}.0/24
+    volumes:
+      - data:/data
+    networks:
+      default:
+        # A name of its own, so a proxy on several networks never reaches
+        # another project's "server".
+        aliases:
+          - tessera-server
+
+  tailscale:
+    image: tailscale/tailscale:v1.106.6
+    restart: unless-stopped
+    depends_on:
+      - server
+    # TS_AUTHKEY, the auth key, comes from tailscale.env beside this file
+    # (or the file TS_AUTHKEY_FILE names), or else from .env. It is needed
+    # for the first start only; the login is kept in the volume.
+    env_file:
+      - path: .env
+        required: false
+      - path: ${TS_AUTHKEY_FILE:-tailscale.env}
+        required: false
+    environment:
+      TS_AUTH_ONCE: "true"
+      TS_HOSTNAME: ${TESSERA_TS_NAME:-tessera}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+    volumes:
+      - tailscale_state:/var/lib/tailscale
+      - ./tailscale-serve.json:/config/serve.json:ro
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${TESSERA_NET:-10.213.86}.0/24
+
+volumes:
+  data:
+  tailscale_state:

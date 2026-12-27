@@ -1,0 +1,8 @@
+# Only what the build needs is sent to Docker, so data and secrets such as
+# deploy/.env never reach an image.
+*
+!go.mod
+!go.sum
+!cmd
+!internal
+!LICENSE

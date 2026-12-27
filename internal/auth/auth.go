@@ -33,6 +33,12 @@ var (
 	// ErrStale: the keyring sent with a key replacement is not the next
 	// version of the stored one.
 	ErrStale = errors.New("stale")
+	// ErrBadSignupCode: invite-only sign-up without a valid sign-up code or
+	// open vault invite.
+	ErrBadSignupCode = errors.New("bad_signup_code")
+	// ErrAccountDisabled: an admin disabled the account. Only said to
+	// someone who proved they know the password.
+	ErrAccountDisabled = errors.New("account_disabled")
 )
 
 // KDF describes the client's password derivation parameters.
@@ -68,7 +74,12 @@ type SignupInput struct {
 	EncNextKey         string `json:"encNextKey"`
 	EncNextKeyRecovery string `json:"encNextKeyRecovery"`
 	SetupCode          string `json:"setupCode"`
-	Device             Device `json:"device"`
+	// In invite-only mode a sign-up needs a sign-up code or the id of an
+	// open vault invite. An invite admits one sign-up and stays open for
+	// joining the vault.
+	SignupCode string `json:"signupCode"`
+	InviteID   string `json:"inviteId"`
+	Device     Device `json:"device"`
 }
 
 // Session is an authenticated device session.
@@ -76,6 +87,8 @@ type Session struct {
 	Token    string `json:"token"`
 	UserID   string `json:"userId"`
 	DeviceID string `json:"deviceId"`
+	// IP is the address of the request, for rate limits.
+	IP string `json:"-"`
 }
 
 // User is the public view of an account.
@@ -148,6 +161,10 @@ func (in *SignupInput) validate() error {
 		return ValidationError{"recoveryAuth"}
 	case !validDevice(in.Device):
 		return ValidationError{"device"}
+	case len(in.SignupCode) > 100:
+		return ValidationError{"signupCode"}
+	case len(in.InviteID) > 100:
+		return ValidationError{"inviteId"}
 	}
 	if in.NextSignHash == "" && in.EncNextKey == "" && in.EncNextKeyRecovery == "" {
 		return nil
@@ -163,22 +180,42 @@ func (in *SignupInput) validate() error {
 	return nil
 }
 
-// Signup creates an account and its first device session.
-func (s *Service) Signup(ctx context.Context, in SignupInput) (Session, bool, error) {
+// Signup creates an account and its first device session. Refused attempts
+// count against the rate limit of ip, which bounds guesses of the setup code.
+func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Session, _ bool, err error) {
 	if err := in.validate(); err != nil {
 		return Session{}, false, err
 	}
+	at, ok := s.limiter.reserve(ipKey(ip))
+	if !ok {
+		return Session{}, false, ErrRateLimited
+	}
+	defer func() {
+		if err == nil {
+			s.limiter.release(ipKey(ip), at)
+		}
+	}()
 	n, err := s.st.UserCount()
 	if err != nil {
 		return Session{}, false, err
 	}
-	first := n == 0
+	first, mode := n == 0, s.signupMode()
 	if first {
 		if in.SetupCode == "" || !s.st.CheckSetupCode(in.SetupCode) {
 			return Session{}, false, ErrSetupCodeRequired
 		}
-	} else if s.signupMode() != "open" {
+	} else if mode != "open" && mode != "invite" {
 		return Session{}, false, ErrSignupClosed
+	}
+	// A sign-up without a usable code or invite stops here, before the slow
+	// hashing, so strangers cannot make the server do it. The transaction
+	// checks again.
+	if !first && mode == "invite" {
+		if ok, err := mayBeAdmitted(s.st.DB, in, store.Now()); err != nil {
+			return Session{}, false, err
+		} else if !ok {
+			return Session{}, false, ErrBadSignupCode
+		}
 	}
 	authKey, _ := base64.RawURLEncoding.DecodeString(in.AuthKey)
 	recovery, _ := base64.RawURLEncoding.DecodeString(in.RecoveryAuth)
@@ -198,6 +235,14 @@ func (s *Service) Signup(ctx context.Context, in SignupInput) (Session, bool, er
 		// Another sign-up won the race for the first account.
 		return Session{}, false, ErrSetupCodeRequired
 	}
+	userID, now := ids.New(), store.Now()
+	// Checked before the email, so that without a code nobody learns which
+	// emails have accounts.
+	if !first && mode == "invite" {
+		if err := admit(tx, in, userID, now); err != nil {
+			return Session{}, false, err
+		}
+	}
 	var taken int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE email = ?`, in.Email).Scan(&taken); err != nil {
 		return Session{}, false, err
@@ -205,7 +250,6 @@ func (s *Service) Signup(ctx context.Context, in SignupInput) (Session, bool, er
 	if taken > 0 {
 		return Session{}, false, ErrEmailTaken
 	}
-	userID, now := ids.New(), store.Now()
 	if _, err := tx.Exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, next_sign_hash, enc_next_key, enc_next_key_recovery, is_admin, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		userID, in.Email, in.KdfSalt, string(kdf), authHash, in.BoxPublic, in.SignPublic, in.EncPrivateMaster, in.EncPrivateRecovery, recoveryHash, in.NextSignHash, in.EncNextKey, in.EncNextKeyRecovery, first, now); err != nil {
 		return Session{}, false, err
@@ -222,6 +266,60 @@ func (s *Service) Signup(ctx context.Context, in SignupInput) (Session, bool, er
 	return sess, first, tx.Commit()
 }
 
+// mayBeAdmitted is the quick check of an invite-only sign-up, before any
+// slow hashing: whether its invite or sign-up code (compared by SHA-256)
+// could admit it now. admit decides, inside the transaction.
+func mayBeAdmitted(db *sql.DB, in SignupInput, now int64) (bool, error) {
+	var n int
+	if ids.Valid(in.InviteID) {
+		if err := db.QueryRow(`SELECT COUNT(*) FROM invites WHERE id = ? AND status = 'open' AND expires_at > ? AND signup_user IS NULL
+			AND EXISTS (SELECT 1 FROM vaults v JOIN users u ON u.id = v.owner_id WHERE v.id = invites.vault_id AND u.disabled = 0)`, in.InviteID, now).Scan(&n); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return true, nil
+		}
+	}
+	if strings.TrimSpace(in.SignupCode) == "" {
+		return false, nil
+	}
+	err := db.QueryRow(`SELECT COUNT(*) FROM signup_codes WHERE code_hash = ? AND used_by IS NULL AND expires_at > ?`, secret.SignupCodeHash(in.SignupCode), now).Scan(&n)
+	return n > 0, err
+}
+
+// admit lets an invite-only sign-up through by recording userID on an open,
+// unexpired invite to a vault of an enabled owner that has admitted nobody
+// yet (the invite stays open for joining the vault), or else by spending an
+// unused, unexpired sign-up code on userID.
+func admit(tx *sql.Tx, in SignupInput, userID string, now int64) error {
+	if ids.Valid(in.InviteID) {
+		res, err := tx.Exec(`UPDATE invites SET signup_user = ? WHERE id = ? AND status = 'open' AND expires_at > ? AND signup_user IS NULL
+			AND EXISTS (SELECT 1 FROM vaults v JOIN users u ON u.id = v.owner_id WHERE v.id = invites.vault_id AND u.disabled = 0)`, userID, in.InviteID, now)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+	}
+	if strings.TrimSpace(in.SignupCode) == "" {
+		return ErrBadSignupCode
+	}
+	res, err := tx.Exec(`UPDATE signup_codes SET used_by = ? WHERE code_hash = ? AND used_by IS NULL AND expires_at > ?`, userID, secret.SignupCodeHash(in.SignupCode), now)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		err = ErrBadSignupCode
+	}
+	return err
+}
+
 func newSession(tx *sql.Tx, userID string, d Device) (Session, error) {
 	sess := Session{Token: ids.Random(32), UserID: userID, DeviceID: ids.New()}
 	now := store.Now()
@@ -229,6 +327,9 @@ func newSession(tx *sql.Tx, userID string, d Device) (Session, error) {
 		return Session{}, err
 	}
 	if _, err := tx.Exec(`INSERT INTO sessions (token_hash, user_id, device_id, created, last_seen) VALUES (?,?,?,?,?)`, secret.TokenHash(sess.Token), userID, sess.DeviceID, now, now); err != nil {
+		return Session{}, err
+	}
+	if _, err := tx.Exec(`UPDATE users SET last_seen = ? WHERE id = ?`, now, userID); err != nil {
 		return Session{}, err
 	}
 	return sess, nil
@@ -265,7 +366,7 @@ type LoginResult struct {
 }
 
 // Login checks the client's authKey and opens a new device session.
-func (s *Service) Login(ctx context.Context, email, authKeyB64 string, d Device) (LoginResult, error) {
+func (s *Service) Login(ctx context.Context, ip, email, authKeyB64 string, d Device) (LoginResult, error) {
 	email = normEmail(email)
 	if !validDevice(d) {
 		return LoginResult{}, ValidationError{"device"}
@@ -282,7 +383,7 @@ func (s *Service) Login(ctx context.Context, email, authKeyB64 string, d Device)
 		return LoginResult{}, err
 	}
 	// Verify runs Argon2id even for unknown emails so timing matches.
-	if err := s.verify(email, authKey, hash); err != nil {
+	if err := s.verify(ip, email, authKey, hash); err != nil {
 		return LoginResult{}, err
 	}
 	if s.afterVerify != nil {
@@ -302,11 +403,12 @@ func (s *Service) Login(ctx context.Context, email, authKeyB64 string, d Device)
 	return res, tx.Commit()
 }
 
-// Authenticate resolves a token to its session and marks it seen.
+// Authenticate resolves a token to its session and marks it seen. Sessions
+// of disabled accounts count as revoked.
 func (s *Service) Authenticate(token string) (Session, error) {
 	h := secret.TokenHash(token)
 	sess := Session{Token: token}
-	err := s.st.DB.QueryRow(`SELECT user_id, device_id FROM sessions WHERE token_hash = ?`, h).Scan(&sess.UserID, &sess.DeviceID)
+	err := s.st.DB.QueryRow(`SELECT s.user_id, s.device_id FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND u.disabled = 0`, h).Scan(&sess.UserID, &sess.DeviceID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Session{}, ErrRevoked
 	}
@@ -315,6 +417,9 @@ func (s *Service) Authenticate(token string) (Session, error) {
 	}
 	now := store.Now()
 	_, _ = s.st.DB.Exec(`UPDATE devices SET last_seen = ? WHERE id = ? AND last_seen < ?`, now, sess.DeviceID, now-30_000)
+	// The account's own time, for the admin list, is written at most once
+	// a minute.
+	_, _ = s.st.DB.Exec(`UPDATE users SET last_seen = ? WHERE id = ? AND last_seen < ?`, now, sess.UserID, now-60_000)
 	return sess, nil
 }
 
@@ -324,23 +429,35 @@ func (s *Service) Logout(sess Session) error {
 	return err
 }
 
-// verify checks authKey against hash under the rate limit of email. The
-// attempt is counted before the slow check, so parallel guesses cannot pass
-// the limit together, and given back when the key turns out to be right.
-func (s *Service) verify(email string, authKey []byte, hash string) error {
-	at, ok := s.limiter.reserve(email)
+// verify checks authKey against hash under the rate limits of email and of
+// the client's address. The attempt is counted before the slow check, so
+// parallel guesses cannot pass a limit together, and given back when the key
+// turns out to be right.
+func (s *Service) verify(ip, email string, authKey []byte, hash string) error {
+	byEmail, ok := s.limiter.reserve(emailKey(email))
 	if !ok {
+		return ErrRateLimited
+	}
+	byIP, ok := s.limiter.reserve(ipKey(ip))
+	if !ok {
+		s.limiter.release(emailKey(email), byEmail)
 		return ErrRateLimited
 	}
 	if !secret.Verify(authKey, hash) {
 		return ErrBadCredentials
 	}
-	s.limiter.release(email, at)
+	s.limiter.release(emailKey(email), byEmail)
+	s.limiter.release(ipKey(ip), byIP)
 	return nil
 }
 
+// The limiter keys of an account and of a client address.
+func emailKey(email string) string { return "email:" + email }
+
+func ipKey(ip string) string { return "ip:" + ip }
+
 // checkPassword verifies the signed-in user's authKey under the login rate
-// limit and returns the stored hash it matched. A write that depends on the
+// limits and returns the stored hash it matched. A write that depends on the
 // check must still find that hash inside its transaction.
 func (s *Service) checkPassword(sess Session, authKeyB64 string) (string, error) {
 	var email, hash string
@@ -351,27 +468,33 @@ func (s *Service) checkPassword(sess Session, authKeyB64 string) (string, error)
 	if err != nil {
 		authKey = nil
 	}
-	if err := s.verify(email, authKey, hash); err != nil {
+	if err := s.verify(sess.IP, email, authKey, hash); err != nil {
 		return "", err
 	}
 	return hash, nil
 }
 
 // beginAsUser opens a transaction and fails with ErrBadCredentials when the
-// password changed since hash was read.
+// password changed since hash was read, and with ErrAccountDisabled when the
+// account is disabled.
 func (s *Service) beginAsUser(ctx context.Context, sess Session, hash string) (*sql.Tx, error) {
 	tx, err := s.st.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	var current string
-	if err := tx.QueryRow(`SELECT auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&current); err != nil {
+	var disabled bool
+	if err := tx.QueryRow(`SELECT auth_hash, disabled FROM users WHERE id = ?`, sess.UserID).Scan(&current, &disabled); err != nil {
 		tx.Rollback()
 		return nil, err
 	}
 	if current != hash {
 		tx.Rollback()
 		return nil, ErrBadCredentials
+	}
+	if disabled {
+		tx.Rollback()
+		return nil, ErrAccountDisabled
 	}
 	return tx, nil
 }
@@ -616,10 +739,196 @@ func (s *Service) ReplaceKeys(ctx context.Context, sess Session, in KeysInput) e
 			return err
 		}
 	}
+	// A reset started with the old recovery words would store blobs of the
+	// old keys.
+	if _, err := tx.Exec(`DELETE FROM reset_tokens WHERE user_id = ?`, sess.UserID); err != nil {
+		return err
+	}
 	if err := signOutOthers(tx, sess); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// ResetTokenTTL is how long a password reset token stays valid.
+const ResetTokenTTL = 10 * time.Minute
+
+// RecoverStartResult carries what the client needs to open its keys with
+// the recovery key, and the token that lets it finish the reset.
+type RecoverStartResult struct {
+	ResetToken              string `json:"resetToken"`
+	Kdf                     KDF    `json:"kdf"`
+	EncPrivateRecovery      string `json:"encPrivateRecovery"`
+	EncNextKeyRecovery      string `json:"encNextKeyRecovery"`
+	EncPreviousKeysRecovery string `json:"encPreviousKeysRecovery"`
+}
+
+// RecoverStart checks recoveryAuth under the login rate limits and issues a
+// single-use reset token. Wrong words and unknown emails fail alike after
+// the same Argon2id run; a disabled account says so only to the right words.
+func (s *Service) RecoverStart(ctx context.Context, ip, email, recoveryAuthB64 string) (RecoverStartResult, error) {
+	email = normEmail(email)
+	recovery, err := base64.RawURLEncoding.DecodeString(recoveryAuthB64)
+	if err != nil {
+		recovery = nil
+	}
+	var userID, hash string
+	err = s.st.DB.QueryRow(`SELECT id, recovery_auth_hash FROM users WHERE email = ?`, email).Scan(&userID, &hash)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return RecoverStartResult{}, err
+	}
+	// An unknown email verifies against "", which costs the same Argon2id run.
+	if err := s.verify(ip, email, recovery, hash); err != nil {
+		return RecoverStartResult{}, err
+	}
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return RecoverStartResult{}, err
+	}
+	defer tx.Rollback()
+	var res RecoverStartResult
+	var current, params string
+	var disabled bool
+	if err := tx.QueryRow(`SELECT recovery_auth_hash, disabled, kdf_params, enc_private_recovery, enc_next_key_recovery, enc_previous_keys_recovery FROM users WHERE id = ?`, userID).
+		Scan(&current, &disabled, &params, &res.EncPrivateRecovery, &res.EncNextKeyRecovery, &res.EncPreviousKeysRecovery); err != nil {
+		return RecoverStartResult{}, err
+	}
+	if current != hash {
+		// A key replacement gave the account new words meanwhile.
+		return RecoverStartResult{}, ErrBadCredentials
+	}
+	if disabled {
+		return RecoverStartResult{}, ErrAccountDisabled
+	}
+	if err := json.Unmarshal([]byte(params), &res.Kdf); err != nil {
+		return RecoverStartResult{}, err
+	}
+	now := store.Now()
+	// One live token per account; expired ones of anyone go too.
+	if _, err := tx.Exec(`DELETE FROM reset_tokens WHERE user_id = ? OR expires_at <= ?`, userID, now); err != nil {
+		return RecoverStartResult{}, err
+	}
+	res.ResetToken = ids.Random(32)
+	if _, err := tx.Exec(`INSERT INTO reset_tokens (token_hash, user_id, expires_at) VALUES (?,?,?)`,
+		secret.TokenHash(res.ResetToken), userID, now+ResetTokenTTL.Milliseconds()); err != nil {
+		return RecoverStartResult{}, err
+	}
+	return res, tx.Commit()
+}
+
+// RecoverFinishInput sets a new password after RecoverStart. EncNextKey and
+// EncPreviousKeys are the account's next key and previous keys rewrapped
+// under the new password, each required exactly when the account has one.
+// An account without a recovery copy of its next key cannot rewrap the old
+// one, so it sends a fresh next key instead: NextSignHash, EncNextKey and
+// EncNextKeyRecovery together.
+type RecoverFinishInput struct {
+	ResetToken         string `json:"resetToken"`
+	NewKdfSalt         string `json:"newKdfSalt"`
+	NewAuthKey         string `json:"newAuthKey"`
+	EncPrivateMaster   string `json:"encPrivateMaster"`
+	EncNextKey         string `json:"encNextKey"`
+	EncPreviousKeys    string `json:"encPreviousKeys"`
+	NextSignHash       string `json:"nextSignHash"`
+	EncNextKeyRecovery string `json:"encNextKeyRecovery"`
+}
+
+// ErrBadResetToken: the reset token is unknown, used or expired.
+var ErrBadResetToken = errors.New("bad_reset_token")
+
+// RecoverFinish spends the reset token, replaces the password and the
+// password-wrapped keys, and deletes every session and device of the
+// account, whose id it returns. The recovery-wrapped keys stay, except that
+// a fresh next key brings its own recovery copy.
+func (s *Service) RecoverFinish(ctx context.Context, in RecoverFinishInput) (string, error) {
+	switch {
+	case in.ResetToken == "" || len(in.ResetToken) > 100:
+		return "", ErrBadResetToken
+	case !decodeLen(in.NewKdfSalt, 16):
+		return "", ValidationError{"newKdfSalt"}
+	case !decodeLen(in.NewAuthKey, 32):
+		return "", ValidationError{"newAuthKey"}
+	case !decodeLen(in.EncPrivateMaster, 0):
+		return "", ValidationError{"encPrivateMaster"}
+	case in.EncNextKey != "" && !decodeLen(in.EncNextKey, 0):
+		return "", ValidationError{"encNextKey"}
+	case in.EncPreviousKeys != "" && !decodeLen(in.EncPreviousKeys, 0):
+		return "", ValidationError{"encPreviousKeys"}
+	}
+	freshNext := in.NextSignHash != "" || in.EncNextKeyRecovery != ""
+	if freshNext && (!decodeLen(in.NextSignHash, 32) || !decodeLen(in.EncNextKey, 0) || !decodeLen(in.EncNextKeyRecovery, 0)) {
+		return "", ValidationError{"nextKey"}
+	}
+	tokenHash := secret.TokenHash(in.ResetToken)
+	// Checked before the slow hash, so that guessing tokens costs nothing.
+	var live int
+	if err := s.st.DB.QueryRow(`SELECT COUNT(*) FROM reset_tokens WHERE token_hash = ? AND expires_at > ?`, tokenHash, store.Now()).Scan(&live); err != nil {
+		return "", err
+	}
+	if live == 0 {
+		return "", ErrBadResetToken
+	}
+	newKey, _ := base64.RawURLEncoding.DecodeString(in.NewAuthKey)
+	newHash := secret.Hash(newKey)
+
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	// Read again inside the transaction: of two finishes with one token,
+	// only the first finds it.
+	var userID string
+	err = tx.QueryRow(`SELECT user_id FROM reset_tokens WHERE token_hash = ? AND expires_at > ?`, tokenHash, store.Now()).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrBadResetToken
+	}
+	if err != nil {
+		return "", err
+	}
+	var disabled bool
+	var nextKey, nextRecovery, previousKeys string
+	if err := tx.QueryRow(`SELECT disabled, enc_next_key, enc_next_key_recovery, enc_previous_keys FROM users WHERE id = ?`, userID).
+		Scan(&disabled, &nextKey, &nextRecovery, &previousKeys); err != nil {
+		return "", err
+	}
+	if disabled {
+		return "", ErrAccountDisabled
+	}
+	if nextRecovery != "" {
+		// The words open the old next key; its commitment stays.
+		if freshNext {
+			return "", ValidationError{"nextKey"}
+		}
+		if !rewrapped(nextKey, in.EncNextKey) {
+			return "", ValidationError{"encNextKey"}
+		}
+	} else if !freshNext && (in.EncNextKey != "" || nextKey != "") {
+		// Without a recovery copy the old next key cannot be rewrapped: a
+		// fresh one replaces it, or the account had none.
+		return "", ValidationError{"nextKey"}
+	}
+	if !rewrapped(previousKeys, in.EncPreviousKeys) {
+		return "", ValidationError{"encPreviousKeys"}
+	}
+	if _, err := tx.Exec(`DELETE FROM reset_tokens WHERE user_id = ?`, userID); err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(`UPDATE users SET kdf_salt = ?, auth_hash = ?, enc_private_master = ?, enc_next_key = ?, enc_previous_keys = ? WHERE id = ?`,
+		in.NewKdfSalt, newHash, in.EncPrivateMaster, in.EncNextKey, in.EncPreviousKeys, userID); err != nil {
+		return "", err
+	}
+	if freshNext {
+		if _, err := tx.Exec(`UPDATE users SET next_sign_hash = ?, enc_next_key_recovery = ? WHERE id = ?`, in.NextSignHash, in.EncNextKeyRecovery, userID); err != nil {
+			return "", err
+		}
+	}
+	for _, q := range []string{`DELETE FROM sessions WHERE user_id = ?`, `DELETE FROM devices WHERE user_id = ?`} {
+		if _, err := tx.Exec(q, userID); err != nil {
+			return "", err
+		}
+	}
+	return userID, tx.Commit()
 }
 
 // Me returns the caller's account.
@@ -670,11 +979,14 @@ func (s *Service) DeleteDevice(sess Session, id string) error {
 }
 
 // limiter counts failed and in-flight attempts per key in a sliding window.
+// Keys whose window has passed are swept out, at most once a window, so
+// addresses seen once do not pile up.
 type limiter struct {
-	mu     sync.Mutex
-	max    int
-	window time.Duration
-	hits   map[string][]time.Time
+	mu        sync.Mutex
+	max       int
+	window    time.Duration
+	hits      map[string][]time.Time
+	lastSweep time.Time
 }
 
 func newLimiter(max int, window time.Duration) *limiter {
@@ -701,6 +1013,12 @@ func (l *limiter) reserve(key string) (time.Time, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
+	if now.Sub(l.lastSweep) >= l.window {
+		for k := range l.hits {
+			l.prune(k, now)
+		}
+		l.lastSweep = now
+	}
 	hits := l.prune(key, now)
 	if len(hits) >= l.max {
 		return time.Time{}, false

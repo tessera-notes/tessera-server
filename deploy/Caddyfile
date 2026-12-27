@@ -1,0 +1,5 @@
+# Caddy fetches and renews the certificate by itself, and passes WebSockets
+# through without extra settings.
+{$TESSERA_DOMAIN} {
+	reverse_proxy tessera-server:8484
+}
