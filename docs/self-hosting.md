@@ -215,6 +215,8 @@ docker volume rm tessera_data
 docker compose up -d
 ```
 
+**Set up [automatic backups](#automatic-backups) before friends rely on the server.**
+
 ## Letting friends in
 
 The sign-up mode decides who can create an account:
@@ -251,9 +253,155 @@ The first makes an account an admin (and enables it if it was disabled). The sec
 
 The `-u 65532:65532` runs the command as the same user as the server. Keep it on every command here: a file created by another user, such as root, can stop the server from starting.
 
-## Backups
+## Automatic backups
 
-A backup has two parts: a copy of the **database**, and the **blobs** folder (your encrypted files). Take both, database first.
+**Strongly recommended.** Your friends' notes are on this server, and a disk can die on any day. With this add-on, every night the server's data is encrypted and copied to **another machine you choose**, over SSH. It keeps 7 daily, 4 weekly and 6 monthly backups. Once a month it restores the latest one and checks it, and the app warns admins when backups fail or stop.
+
+The other machine cannot read the backups: they are encrypted with a password that you keep.
+
+You need:
+
+- another machine that stays on, runs an SSH server (OpenSSH) and has room for the backups;
+- a way for this server to reach it over SSH. With [Tailscale](https://tailscale.com), install it on **both machines themselves** and use the other machine's `100.x.y.z` address. The Tailscale container of recipe (b) is not enough for this;
+- Docker Compose 2.40 or newer (`docker compose version`);
+- free space on this server as large as its data plus the database once more, for the monthly check.
+
+In the commands below, replace `100.64.0.10` with the other machine's address.
+
+### 1. Prepare the other machine
+
+Make a user for the backups and a folder it owns:
+
+```sh
+sudo useradd --create-home --shell /usr/sbin/nologin tessera-backup
+sudo usermod -p '*' tessera-backup
+sudo install -d -o tessera-backup -g tessera-backup -m 700 /srv/tessera-backups
+```
+
+(The second line allows logging in with a key while no password works.) If that machine's SSH settings list who may log in (`AllowUsers` or `AllowGroups`), add the user. If it uses **Tailscale SSH**, turn that off there (`sudo tailscale set --ssh=false`): it answers instead of OpenSSH and ignores the key you add below.
+
+### 2. Make the key and the password
+
+On the server, in the `deploy` folder:
+
+```sh
+mkdir -m 700 backup-secrets
+ssh-keygen -t ed25519 -N "" -C tessera-backup -f backup-secrets/ssh_key
+openssl rand -base64 32 > backup-secrets/password
+cat backup-secrets/password
+```
+
+**Now copy that password somewhere else**, such as your password manager. If this server is lost, the password is lost with it, and **without it the backups cannot be read by anyone**, you included.
+
+### 3. Let the key in, for file transfer only
+
+Print the public key on the server:
+
+```sh
+cat backup-secrets/ssh_key.pub
+```
+
+On the other machine, put that line into the user's `authorized_keys`, with `restrict,command="internal-sftp" ` in front of it. Those words allow this key to transfer files and nothing else:
+
+```sh
+sudo install -d -o tessera-backup -g tessera-backup -m 700 /home/tessera-backup/.ssh
+echo 'restrict,command="internal-sftp" ssh-ed25519 AAAA... tessera-backup' |
+  sudo tee /home/tessera-backup/.ssh/authorized_keys
+sudo chown tessera-backup:tessera-backup /home/tessera-backup/.ssh/authorized_keys
+sudo chmod 600 /home/tessera-backup/.ssh/authorized_keys
+```
+
+### 4. Remember the other machine's host key
+
+So that the server never sends backups to an impostor. On the server:
+
+```sh
+ssh-keyscan -t ed25519 100.64.0.10 > backup-secrets/known_hosts
+ssh-keygen -lf backup-secrets/known_hosts
+```
+
+On the other machine, run `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`. The `SHA256:...` part must be the same on both.
+
+If SSH listens on another port there, such as 2222, add `-p 2222` to `ssh-keyscan`, and write the address in step 6 as `sftp://tessera-backup@100.64.0.10:2222//srv/tessera-backups`.
+
+### 5. Hand the files to the backup container
+
+The container runs as user 65532, not as you:
+
+```sh
+docker run --rm -v "$PWD/backup-secrets:/s" alpine sh -c \
+  'cd /s && chown 65532:65532 password ssh_key known_hosts && chmod 400 password ssh_key known_hosts'
+```
+
+From now on, reading or changing them takes `sudo`.
+
+### 6. Switch it on
+
+Make a token, a secret that the server and the backup container share:
+
+```sh
+openssl rand -hex 32
+```
+
+In `.env`, add `compose.backup.yml` to your recipe, then the settings:
+
+```
+COMPOSE_FILE=compose.caddy.yml:compose.backup.yml
+TESSERA_BACKUP_TOKEN=<the token>
+TESSERA_BACKUP_REPO=sftp:tessera-backup@100.64.0.10:/srv/tessera-backups
+TZ=Europe/Berlin
+```
+
+`TZ` is your time zone, such as `America/New_York`; without it, times are UTC. Backups start at 03:30; set `TESSERA_BACKUP_TIME` for another time. Then:
+
+```sh
+chmod 600 .env
+docker compose up -d --build
+```
+
+### 7. Try it now
+
+Do not wait for the night:
+
+```sh
+docker compose run --rm backup --now
+docker compose run --rm backup --drill-now
+```
+
+The first makes a backup and the second restores it and checks it. Each ends with `ok: true`. If one ends with `ok: false`, the lines above say why:
+
+| Message | What to check |
+|---|---|
+| `Permission denied (publickey...)` | the `authorized_keys` line from step 3, and that the file and its folder belong to `tessera-backup` |
+| `Host key verification failed` | `known_hosts` must name the same address as `TESSERA_BACKUP_REPO` (step 4) |
+| `Connection refused` or `timed out` | the address, and that this server can reach the other machine |
+| `not readable by user` | step 5 |
+| `permission denied` while creating the repository | the folder from step 1 must belong to `tessera-backup` |
+
+### Knowing that it keeps working
+
+In the app, Settings, Sync, **Server admin** shows the last backup and the last restore check. It warns:
+
+- **No automatic backups are set up**, if none has ever reported;
+- **The last backup failed**;
+- **The last restore check failed**;
+- **No backup in 2 days**.
+
+Look there now and then. The details are in `docker compose logs backup`.
+
+The restore check runs after the first backup of each month. A night missed because the server was off is made up when it starts again. A failed run is not repeated until the next night, or the next month for the check, so after fixing the cause run the commands of step 7.
+
+### Good to know about these backups
+
+- `docker compose run --rm backup restic snapshots` lists the backups. Any other `restic` command works the same way.
+- If the backups on the other machine are deleted, or its disk is replaced, the container reports a failure rather than quietly starting over. Once you know why, start again with `docker compose run --rm backup restic init`.
+- Whoever controls this server can also delete its backups, because the SSH key can remove files. To protect against that, take filesystem snapshots of the folder on the other machine. restic's [rest-server](https://github.com/restic/rest-server) with `--append-only` is an advanced alternative that this container does not support as it is: removing old backups would be refused and reported as a failure.
+- restic also supports cloud storage. This guide and its tests cover SSH only.
+- To switch backups off, remove `compose.backup.yml` from `COMPOSE_FILE` and run `docker compose up -d --remove-orphans`. The admin section will warn that no backup has arrived.
+
+## Backups by hand
+
+Without the add-on above, or for an extra copy, for example before an upgrade. A backup has two parts: a copy of the **database**, and the **blobs** folder (your encrypted files). Take both, database first.
 
 ```sh
 mkdir -p ~/tessera-backups/$(date +%F)
@@ -278,6 +426,41 @@ Restoring puts the whole server back to the moment of the backup:
 - **everyone is signed out** and has to log in again.
 
 A restore brings back the server as it was at the backup. Anyone removed from a vault since then is a member again, and anyone who replaced their keys after losing a device is back on their old keys. Vault owners must remove those people again, and those users must replace their keys again.
+
+### From an automatic backup
+
+```sh
+# 1. Stop the server and the backups.
+docker compose stop server backup
+
+# 2. Pick a backup. The newest is at the bottom.
+docker compose run --rm --no-deps backup restic snapshots
+
+# 3. Fetch it. "latest" is the newest; or give an ID from the list.
+docker volume create tessera_restore
+docker compose run --rm --no-deps -v tessera_restore:/restore backup \
+  restic restore latest --host tessera --tag tessera --target /restore
+
+# 4. Copy it into the server's volume, owned by the server's user.
+docker run --rm -v tessera_data:/data -v tessera_restore:/restore:ro alpine sh -c '
+  cp "$(ls /restore/data/backup/tessera-*.db | tail -n 1)" /data/restore.db &&
+  mkdir -p /data/blobs &&
+  if [ -d /restore/data/blobs ]; then cp -r /restore/data/blobs/. /data/blobs/; fi &&
+  chown -R 65532:65532 /data'
+
+# 5. Restore, as the server's user, with the server still stopped.
+docker compose run --rm --no-deps -u 65532:65532 server restore /data/restore.db
+
+# 6. Start everything again, and remove the fetched copy.
+docker compose up -d
+docker volume rm tessera_restore
+```
+
+Then remove the files the restore left, as shown at the end of the next part.
+
+**On a new machine**, set up the server as above, then repeat steps 2 to 6 of [Automatic backups](#automatic-backups) with one difference: in step 2, put your saved password into `backup-secrets/password` instead of making a new one. The key is new, so step 3 replaces the old one. Then run `docker compose up --build --no-start`, and follow the restore commands above from their step 2. **Do not start the new server or its backups before restoring**: a backup of the empty server would become the newest one. If that happened, give the ID of an older one instead of `latest`.
+
+### From a backup made by hand
 
 To restore the backup in `~/tessera-backups/2026-01-31`:
 
@@ -307,7 +490,7 @@ The database from before the restore is kept as `/data/tessera.db.before-restore
 docker run --rm -v tessera_data:/data alpine sh -c 'rm -f /data/tessera.db.before-restore* /data/restore.db'
 ```
 
-**On a new machine**, set up as above, then run `docker compose up --build --no-start` to create the volume, and follow the steps from 2.
+**On a new machine**, set up as above, then run `docker compose up --build --no-start` to create the volume, and follow the steps from 2 of this part.
 
 ### What people see after a restore
 

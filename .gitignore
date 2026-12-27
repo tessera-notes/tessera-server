@@ -5,3 +5,4 @@ bin/
 deploy/.env
 deploy/tailscale.env
 deploy/compose.local.yml
+deploy/backup-secrets/

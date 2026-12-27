@@ -4,6 +4,7 @@ package deploy
 
 import (
 	"os"
+	"os/exec"
 	"regexp"
 	"strings"
 	"testing"
@@ -68,5 +69,47 @@ func TestDockerCheckLeavesARealDeploymentAndNothingBehind(t *testing.T) {
 	}
 	if !strings.Contains(mk, "docker image rm $(BUILDKIT_IMAGE)") || !strings.Contains(mk, "docker buildx rm $(BUILDER)") {
 		t.Error("docker-check leaves the builder or its image behind")
+	}
+}
+
+func TestBackupContainerCanOnlyReadAndNeedsNoDocker(t *testing.T) {
+	s := read(t, "compose.backup.yml")
+	for _, want := range []string{"      - data:/data:ro\n", "server: service:server", "cap_drop:", "no-new-privileges:true", "create_host_path: false"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("compose.backup.yml lacks %q", want)
+		}
+	}
+	// Both services get the token.
+	if n := strings.Count(s, "TESSERA_BACKUP_TOKEN: ${TESSERA_BACKUP_TOKEN:?"); n != 2 {
+		t.Errorf("the token is passed to %d services, want 2", n)
+	}
+	if strings.Contains(s, "docker.sock") {
+		t.Error("the backup container gets the Docker socket")
+	}
+	d := read(t, "backup/Dockerfile")
+	if !regexp.MustCompile(`(?m)^FROM restic/restic:\d+\.\d+\.\d+$`).MatchString(d) {
+		t.Error("restic is not pinned to a version")
+	}
+	if !strings.Contains(d, "\nUSER 65532:65532\n") {
+		t.Error("the backup container does not run as the server's user")
+	}
+	if !strings.Contains(read(t, "../.gitignore"), "deploy/backup-secrets/") {
+		t.Error("the backup secrets are not ignored by git")
+	}
+}
+
+func TestBackupScriptNeverPrintsItsSecrets(t *testing.T) {
+	s := read(t, "backup/run.sh")
+	if regexp.MustCompile(`(?m)^\s*set -[a-z]*x`).MatchString(s) {
+		t.Error("run.sh traces its commands")
+	}
+	// The token reaches curl on its input, never as an argument.
+	if strings.Contains(s, `-H "Authorization`) || !strings.Contains(s, "curl -K -") {
+		t.Error("the token is on curl's command line")
+	}
+	for _, f := range []string{"backup/run.sh", "backup/test.sh"} {
+		if out, err := exec.Command("sh", "-n", f).CombinedOutput(); err != nil {
+			t.Errorf("%s: %v %s", f, err, out)
+		}
 	}
 }
