@@ -207,6 +207,16 @@ func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Sess
 	} else if mode != "open" && mode != "invite" {
 		return Session{}, false, ErrSignupClosed
 	}
+	// A sign-up without a usable code or invite stops here, before the slow
+	// hashing, so strangers cannot make the server do it. The transaction
+	// checks again.
+	if !first && mode == "invite" {
+		if ok, err := mayBeAdmitted(s.st.DB, in, store.Now()); err != nil {
+			return Session{}, false, err
+		} else if !ok {
+			return Session{}, false, ErrBadSignupCode
+		}
+	}
 	authKey, _ := base64.RawURLEncoding.DecodeString(in.AuthKey)
 	recovery, _ := base64.RawURLEncoding.DecodeString(in.RecoveryAuth)
 	authHash, recoveryHash := secret.Hash(authKey), secret.Hash(recovery)
@@ -254,6 +264,27 @@ func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Sess
 		return Session{}, false, err
 	}
 	return sess, first, tx.Commit()
+}
+
+// mayBeAdmitted is the quick check of an invite-only sign-up, before any
+// slow hashing: whether its invite or sign-up code (compared by SHA-256)
+// could admit it now. admit decides, inside the transaction.
+func mayBeAdmitted(db *sql.DB, in SignupInput, now int64) (bool, error) {
+	var n int
+	if ids.Valid(in.InviteID) {
+		if err := db.QueryRow(`SELECT COUNT(*) FROM invites WHERE id = ? AND status = 'open' AND expires_at > ? AND signup_user IS NULL
+			AND EXISTS (SELECT 1 FROM vaults v JOIN users u ON u.id = v.owner_id WHERE v.id = invites.vault_id AND u.disabled = 0)`, in.InviteID, now).Scan(&n); err != nil {
+			return false, err
+		}
+		if n > 0 {
+			return true, nil
+		}
+	}
+	if strings.TrimSpace(in.SignupCode) == "" {
+		return false, nil
+	}
+	err := db.QueryRow(`SELECT COUNT(*) FROM signup_codes WHERE code_hash = ? AND used_by IS NULL AND expires_at > ?`, secret.SignupCodeHash(in.SignupCode), now).Scan(&n)
+	return n > 0, err
 }
 
 // admit lets an invite-only sign-up through by recording userID on an open,

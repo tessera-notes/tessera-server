@@ -41,3 +41,55 @@ func TestLoginRefusedWhenPasswordChangesDuringVerification(t *testing.T) {
 		t.Fatalf("left %d devices and %d sessions", devices, sessions)
 	}
 }
+
+func signupInput(email string) SignupInput {
+	b := func(n int) string { return base64.RawURLEncoding.EncodeToString(make([]byte, n)) }
+	return SignupInput{
+		Email: email, KdfSalt: b(16), Kdf: DefaultKDF, AuthKey: b(32), BoxPublic: b(32), SignPublic: b(32),
+		EncPrivateMaster: b(64), EncPrivateRecovery: b(64), RecoveryAuth: b(32),
+		Device: Device{Name: "Laptop", Platform: "linux"},
+	}
+}
+
+func TestInviteModeSignupWithoutAValidCodeDoesNoArgon2id(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "tessera.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.DB.Exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, created) VALUES ('admin', 'admin@example.com', '', '{}', '', '', '', '', '', '', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.Exec(`INSERT INTO signup_codes (id, code_hash, created, expires_at) VALUES ('c', ?, 0, 9999999999999)`, secret.SignupCodeHash("GOOD-CODE")); err != nil {
+		t.Fatal(err)
+	}
+	s := New(st, func() string { return "invite" })
+	for i, in := range []SignupInput{signupInput("a@example.com"), signupInput("b@example.com"), signupInput("c@example.com")} {
+		switch i {
+		case 1:
+			in.SignupCode = "WRONG-CODE"
+		case 2:
+			in.InviteID = "AAAAAAAAAAAAAAAAAAAAAA"
+		}
+		before := secret.Runs()
+		_, _, err := s.Signup(context.Background(), "192.0.2.1", in)
+		if !errors.Is(err, ErrBadSignupCode) {
+			t.Fatalf("%d: %v", i, err)
+		}
+		if n := secret.Runs() - before; n != 0 {
+			t.Fatalf("%d: a refused sign-up ran Argon2id %d times", i, n)
+		}
+	}
+	in := signupInput("d@example.com")
+	in.SignupCode = "good-code"
+	if _, _, err := s.Signup(context.Background(), "192.0.2.1", in); err != nil {
+		t.Fatalf("with the code: %v", err)
+	}
+	// The code is spent: the pre-check refuses it too.
+	in = signupInput("e@example.com")
+	in.SignupCode = "GOOD-CODE"
+	before := secret.Runs()
+	if _, _, err := s.Signup(context.Background(), "192.0.2.1", in); !errors.Is(err, ErrBadSignupCode) || secret.Runs() != before {
+		t.Fatalf("a spent code: %v, %d runs", err, secret.Runs()-before)
+	}
+}

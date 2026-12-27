@@ -21,6 +21,9 @@ COPY LICENSE /usr/share/doc/tessera-server/LICENSE
 # 65532 is the image's nonroot user. A new volume copies this ownership.
 COPY --from=build --chown=65532:65532 /out/data /data
 ENV TESSERA_DATA_DIR=/data
+# The Go runtime collects garbage harder as the heap nears this, keeping the
+# server within its 100 MB memory target.
+ENV GOMEMLIMIT=80MiB
 USER 65532:65532
 VOLUME /data
 EXPOSE 8484

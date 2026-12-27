@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,18 +16,24 @@ import (
 )
 
 // MaxConcurrent caps simultaneous Argon2id runs (64 MiB each), so a burst of
-// logins or sign-ups cannot exhaust the server's memory; others wait.
-const MaxConcurrent = 2
+// logins or sign-ups cannot exhaust the server's memory; others wait. One
+// at a time keeps the server within its 100 MB memory target.
+const MaxConcurrent = 1
 
 var (
 	slots    = make(chan struct{}, MaxConcurrent)
 	active   atomic.Int32
 	peakMu   sync.Mutex
 	peakSeen int32
+	runs     atomic.Int64
 )
+
+// Runs counts the Argon2id runs since the process started.
+func Runs() int64 { return runs.Load() }
 
 func idKey(value, salt []byte) []byte {
 	slots <- struct{}{}
+	runs.Add(1)
 	n := active.Add(1)
 	peakMu.Lock()
 	if n > peakSeen {
@@ -37,7 +44,11 @@ func idKey(value, salt []byte) []byte {
 		active.Add(-1)
 		<-slots
 	}()
-	return argon2.IDKey(value, salt, passes, memKiB, threads, keyLen)
+	key := argon2.IDKey(value, salt, passes, memKiB, threads, keyLen)
+	// The 64 MiB goes back to the system before the next run starts, so
+	// the resident size does not stay at its peak.
+	debug.FreeOSMemory()
+	return key
 }
 
 func peak() int32 {

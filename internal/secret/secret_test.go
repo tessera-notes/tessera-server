@@ -5,7 +5,10 @@ import (
 	"testing"
 )
 
-func TestHashRunsAtMostTwoAtATime(t *testing.T) {
+func TestHashRunsOneAtATime(t *testing.T) {
+	if MaxConcurrent != 1 {
+		t.Fatalf("MaxConcurrent is %d: two 64 MiB runs at once pass the memory target", MaxConcurrent)
+	}
 	resetPeak()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -19,7 +22,18 @@ func TestHashRunsAtMostTwoAtATime(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if p := peak(); p > MaxConcurrent || p < 1 {
+	if p := peak(); p != 1 {
 		t.Fatalf("peak concurrency %d, limit %d", p, MaxConcurrent)
+	}
+}
+
+func TestRunsCountsArgon2idWork(t *testing.T) {
+	before := Runs()
+	h := Hash([]byte("value"))
+	Verify([]byte("value"), h)
+	TokenHash("token")
+	SignupCodeHash("code")
+	if n := Runs() - before; n != 2 {
+		t.Fatalf("counted %d Argon2id runs, want 2", n)
 	}
 }
