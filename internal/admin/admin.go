@@ -1,5 +1,6 @@
 // Package admin implements the server administration: the settings an admin
-// may change, the accounts list, disabling accounts and sign-up codes. It
+// may change, the accounts list, disabling and deleting accounts and sign-up
+// codes. It
 // sees only emails, sizes, timestamps and counts, never notes or file names.
 package admin
 
@@ -29,7 +30,7 @@ var (
 	ErrBadRequest = errors.New("bad_request")
 	// ErrLastAdmin: the change would leave no enabled admin.
 	ErrLastAdmin = errors.New("last_admin")
-	// ErrSelf: an admin tried to disable its own account.
+	// ErrSelf: an admin tried to disable or delete its own account.
 	ErrSelf = errors.New("self")
 )
 
@@ -464,6 +465,184 @@ func (s *Service) UpdateUser(ctx context.Context, callerID, id string, in UserIn
 		return User{}, err
 	}
 	return u, tx.Commit()
+}
+
+// OwnedVault is a vault that deleting its owner's account deletes.
+type OwnedVault struct {
+	ID string `json:"id"`
+	// EncName is the name as the owner's app encrypted it.
+	EncName string `json:"encName"`
+	// Members counts the vault's other members, pending ones included,
+	// who lose its server copy.
+	Members int `json:"members"`
+}
+
+// DeletePreview says what deleting an account removes.
+type DeletePreview struct {
+	OwnedVaults []OwnedVault `json:"ownedVaults"`
+	// Memberships counts the account's places in vaults of others, pending
+	// ones included. Those vaults stay.
+	Memberships int `json:"memberships"`
+	Devices     int `json:"devices"`
+}
+
+// DeletePreview reads, in one transaction, what DeleteUser would remove.
+func (s *Service) DeletePreview(ctx context.Context, id string) (DeletePreview, error) {
+	out := DeletePreview{OwnedVaults: []OwnedVault{}}
+	tx, err := s.st.DB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE id = ?`, id).Scan(&n); err != nil {
+		return out, err
+	}
+	if n == 0 {
+		return out, ErrNotFound
+	}
+	rows, err := tx.Query(`SELECT v.id, v.enc_name, (SELECT COUNT(*) FROM members m WHERE m.vault_id = v.id AND m.user_id <> v.owner_id)
+		FROM vaults v WHERE v.owner_id = ? ORDER BY v.created, v.id`, id)
+	if err != nil {
+		return out, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var v OwnedVault
+		if err := rows.Scan(&v.ID, &v.EncName, &v.Members); err != nil {
+			return out, err
+		}
+		out.OwnedVaults = append(out.OwnedVaults, v)
+	}
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	err = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM members m JOIN vaults v ON v.id = m.vault_id WHERE m.user_id = ? AND v.owner_id <> m.user_id),
+		(SELECT COUNT(*) FROM devices WHERE user_id = ?)`, id, id).Scan(&out.Memberships, &out.Devices)
+	return out, err
+}
+
+// BlobFile names the file of a stored blob.
+type BlobFile struct{ Vault, ID string }
+
+// Deleted is what DeleteUser removed from the database.
+type Deleted struct {
+	// Vaults are the account's owned vaults.
+	Vaults []string
+	// Files are the blob files of those vaults, for the caller to remove
+	// from disk now that their rows are gone.
+	Files []BlobFile
+}
+
+// DeleteUser deletes an account for an admin, who confirms it with the
+// account's email. In one transaction it deletes the vaults the account
+// owns with everything in them (their restore heads too, which have no
+// foreign key), its member rows, envelopes, grants, key-change requests and
+// accepted invites in vaults of others, its sessions, devices, keyring and
+// reset tokens, unlinks the sign-up code it used, and deletes the account,
+// whose email is then free. The membership chains of other vaults keep
+// their records naming it: they are signed history. No other account's
+// byte counter changes: the deleted vaults' bytes were counted against
+// their owner only, whose row goes. It refuses the
+// caller's own account and the last enabled admin. The caller must remove
+// the returned files and close the account's connections after.
+func (s *Service) DeleteUser(ctx context.Context, callerID, id, confirmEmail string) (Deleted, error) {
+	var out Deleted
+	if id == callerID {
+		return out, ErrSelf
+	}
+	tx, err := s.st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+	var allowed bool
+	if err := tx.QueryRow(`SELECT is_admin = 1 AND disabled = 0 FROM users WHERE id = ?`, callerID).Scan(&allowed); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return out, err
+	}
+	if !allowed {
+		return out, ErrForbidden
+	}
+	var email string
+	err = tx.QueryRow(`SELECT email FROM users WHERE id = ?`, id).Scan(&email)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, ErrNotFound
+	}
+	if err != nil {
+		return out, err
+	}
+	if strings.ToLower(strings.TrimSpace(confirmEmail)) != email {
+		return out, ErrBadRequest
+	}
+	rows, err := tx.Query(`SELECT b.vault_id, b.id FROM blobs b JOIN vaults v ON v.id = b.vault_id WHERE v.owner_id = ? ORDER BY b.vault_id, b.id`, id)
+	if err != nil {
+		return out, err
+	}
+	for rows.Next() {
+		var f BlobFile
+		if err := rows.Scan(&f.Vault, &f.ID); err != nil {
+			rows.Close()
+			return out, err
+		}
+		out.Files = append(out.Files, f)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	rows, err = tx.Query(`SELECT id FROM vaults WHERE owner_id = ? ORDER BY id`, id)
+	if err != nil {
+		return out, err
+	}
+	for rows.Next() {
+		var v string
+		if err := rows.Scan(&v); err != nil {
+			rows.Close()
+			return out, err
+		}
+		out.Vaults = append(out.Vaults, v)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return out, err
+	}
+	for _, v := range out.Vaults {
+		// The vault's other rows go with it by their foreign keys.
+		for _, q := range []string{
+			`DELETE FROM restore_heads WHERE vault_id = ?`,
+			`DELETE FROM blobs WHERE vault_id = ?`,
+			`DELETE FROM vaults WHERE id = ?`,
+		} {
+			if _, err := tx.Exec(q, v); err != nil {
+				return out, err
+			}
+		}
+	}
+	for _, q := range []string{
+		`DELETE FROM members WHERE user_id = ?`,
+		`DELETE FROM envelopes WHERE user_id = ?`,
+		`DELETE FROM grants WHERE user_id = ?`,
+		`DELETE FROM key_changes WHERE user_id = ?`,
+		`DELETE FROM invites WHERE accepted_user = ?`,
+		`DELETE FROM sessions WHERE user_id = ?`,
+		`DELETE FROM devices WHERE user_id = ?`,
+		`DELETE FROM keyrings WHERE user_id = ?`,
+		`DELETE FROM reset_tokens WHERE user_id = ?`,
+		`UPDATE signup_codes SET used_by = NULL WHERE used_by = ?`,
+		`DELETE FROM users WHERE id = ?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return out, err
+		}
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE is_admin = 1 AND disabled = 0`).Scan(&n); err != nil {
+		return out, err
+	}
+	if n == 0 {
+		return out, ErrLastAdmin
+	}
+	return out, tx.Commit()
 }
 
 // MakeAdmin makes the account with this email an enabled admin, for an

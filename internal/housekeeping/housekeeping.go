@@ -411,42 +411,67 @@ func pruneBlobs(ctx context.Context, db *sql.DB, b blobs.Store, now time.Time, r
 	return append(diskErrs, errs...), err
 }
 
+// File names a blob file on disk.
+type File struct{ Vault, ID string }
+
+// removeUnrecorded removes the files no blobs row names, inside one
+// transaction, so no row can be recorded for one of them meanwhile; a file
+// whose row exists is never removed. While a backup has paused blob
+// deletion it removes nothing and reports paused.
+func removeUnrecorded(ctx context.Context, db *sql.DB, b blobs.Store, files []File, now time.Time) (paused bool, diskErrs []error, err error) {
+	err = inTx(ctx, db, func(tx *sql.Tx) error {
+		if paused, err = blobsPaused(tx, now); err != nil || paused {
+			return err
+		}
+		for _, f := range files {
+			var n int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs WHERE vault_id = ? AND id = ?`, f.Vault, f.ID).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				continue
+			}
+			if err := b.Delete(f.Vault, f.ID); err != nil {
+				diskErrs = append(diskErrs, fmt.Errorf("remove file %s/%s: %w", f.Vault, f.ID, err))
+			}
+		}
+		return nil
+	})
+	return paused, diskErrs, err
+}
+
+// RemoveFiles removes the files of blobs whose rows a committed transaction
+// deleted, such as those of a deleted account's vaults, 500 per
+// transaction as a sweep does. While a backup has paused blob deletion it
+// leaves them, and the rest, to a later sweep (sweepFiles), and reports how
+// many it left. Disk errors are returned apart from database errors.
+func RemoveFiles(ctx context.Context, st *store.Store, b blobs.Store, files []File, now time.Time) (left int, diskErrs []error, err error) {
+	for i := 0; i < len(files); i += batch {
+		paused, errs, err := removeUnrecorded(ctx, st.DB, b, files[i:min(i+batch, len(files))], now)
+		diskErrs = append(diskErrs, errs...)
+		if err != nil || paused {
+			return len(files) - i, diskErrs, err
+		}
+	}
+	return 0, diskErrs, nil
+}
+
 // sweepFiles removes files on disk that have no blobs row and were last
 // written more than a day ago: blobs whose row was deleted before a crash,
 // and uploads that never finished. A younger file may be an upload about to
-// record its row. Each batch checks for the rows and removes the files
-// inside one transaction, so no row can be recorded for a file meanwhile; a
-// file whose row exists is never removed.
+// record its row. Each batch is checked and removed by removeUnrecorded.
 func sweepFiles(ctx context.Context, db *sql.DB, b blobs.Store, now time.Time) ([]error, error) {
-	type file struct{ vault, id string }
 	var diskErrs []error
 	before := now.Add(-blobGrace)
-	var pending []file
+	var pending []File
 	stop := false
 	flush := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
-		err := inTx(ctx, db, func(tx *sql.Tx) error {
-			paused, err := blobsPaused(tx, now)
-			if err != nil || paused {
-				stop = paused
-				return err
-			}
-			for _, f := range pending {
-				var n int
-				if err := tx.QueryRow(`SELECT COUNT(*) FROM blobs WHERE vault_id = ? AND id = ?`, f.vault, f.id).Scan(&n); err != nil {
-					return err
-				}
-				if n > 0 {
-					continue
-				}
-				if err := b.Delete(f.vault, f.id); err != nil {
-					diskErrs = append(diskErrs, fmt.Errorf("remove file %s/%s: %w", f.vault, f.id, err))
-				}
-			}
-			return nil
-		})
+		paused, errs, err := removeUnrecorded(ctx, db, b, pending, now)
+		diskErrs = append(diskErrs, errs...)
+		stop = paused
 		pending = pending[:0]
 		return err
 	}
@@ -454,7 +479,7 @@ func sweepFiles(ctx context.Context, db *sql.DB, b blobs.Store, now time.Time) (
 		if stop || !mod.Before(before) {
 			return nil
 		}
-		pending = append(pending, file{vault, id})
+		pending = append(pending, File{vault, id})
 		if len(pending) >= batch {
 			return flush()
 		}

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/tessera-notes/tessera-server/internal/ids"
 )
@@ -27,6 +28,64 @@ type Member struct {
 	Email  string `json:"email"`
 	Role   string `json:"role"`
 	Status string `json:"status"`
+	// Deleted marks a member of the chain whose account an admin deleted:
+	// it has no email and no member row, and stays in the chain until the
+	// owner removes it.
+	Deleted bool `json:"deleted,omitempty"`
+}
+
+// chainMembers replays the vault's membership chain, inside tx, to the
+// members it names now with their roles. The server does not verify the
+// records (clients do); one that does not parse names nobody.
+func chainMembers(tx *sql.Tx, vaultID string) (map[string]string, error) {
+	out := map[string]string{}
+	owner := ""
+	err := eachRow(tx, func(rows *sql.Rows) error {
+		var rec string
+		var m memberRecord
+		if err := rows.Scan(&rec); err != nil {
+			return err
+		}
+		if json.Unmarshal([]byte(rec), &m) != nil {
+			return nil
+		}
+		switch m.Op {
+		case "create":
+			out[m.UserID], owner = "owner", m.UserID
+		case "add", "role":
+			out[m.UserID] = m.Role
+		case "remove":
+			delete(out, m.UserID)
+		case "transfer":
+			if _, ok := out[owner]; ok {
+				out[owner] = "editor"
+			}
+			out[m.UserID], owner = "owner", m.UserID
+		}
+		return nil
+	}, `SELECT record FROM membership WHERE vault_id = ? ORDER BY version`, vaultID)
+	return out, err
+}
+
+// deletedMembers are the members the vault's chain names, with their roles,
+// whose accounts no longer exist: deleted by an admin, so without a member
+// row, envelopes or grants.
+func deletedMembers(tx *sql.Tx, vaultID string) (map[string]string, error) {
+	chain, err := chainMembers(tx, vaultID)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for id, role := range chain {
+		var n int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM users WHERE id = ?`, id).Scan(&n); err != nil {
+			return nil, err
+		}
+		if n == 0 {
+			out[id] = role
+		}
+	}
+	return out, nil
 }
 
 // ownerTx checks, inside tx, that userID is a member and the current owner.
@@ -159,7 +218,17 @@ func (s *Service) AppendMembership(ctx context.Context, vaultID, userID string, 
 		}
 		_, err = tx.Exec(`UPDATE members SET role = ? WHERE vault_id = ? AND user_id = ?`, m.Role, vaultID, m.UserID)
 	case "remove":
-		if !exists || role == "owner" {
+		if !exists {
+			// A member whose account was deleted has no row left, only
+			// its place in the chain, which the owner removes it from.
+			gone, err := deletedMembers(tx, vaultID)
+			if err != nil {
+				return err
+			}
+			if r, ok := gone[m.UserID]; !ok || r == "owner" {
+				return ErrBadRequest
+			}
+		} else if role == "owner" {
 			return ErrBadRequest
 		}
 		if err := sameKeys(tx, vaultID, m); err != nil {
@@ -378,12 +447,24 @@ func (s *Service) AppendEpoch(ctx context.Context, vaultID, userID string, epoch
 	if _, err := tx.Exec(`INSERT INTO epochs (vault_id, epoch, record, signature) VALUES (?,?,?,?)`, vaultID, epoch, string(record), sig); err != nil {
 		return err
 	}
+	var gone map[string]string
 	for _, v := range envs {
 		var n int
 		if err := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, v.UserID).Scan(&n); err != nil {
 			return err
 		}
 		if n == 0 {
+			// The chain still names a member whose account was deleted, so
+			// the owner seals to it until removing it; there is nobody to
+			// store the envelope for.
+			if gone == nil {
+				if gone, err = deletedMembers(tx, vaultID); err != nil {
+					return err
+				}
+			}
+			if _, ok := gone[v.UserID]; ok {
+				continue
+			}
 			return ErrBadRequest
 		}
 		if _, err := tx.Exec(`INSERT INTO envelopes (vault_id, epoch, user_id, sealed) VALUES (?,?,?,?) ON CONFLICT(vault_id, epoch, user_id) DO UPDATE SET sealed = excluded.sealed`, vaultID, epoch, v.UserID, v.Sealed); err != nil {
@@ -447,23 +528,45 @@ func (s *Service) PutGrant(ctx context.Context, vaultID, ownerID, userID string,
 	return tx.Commit()
 }
 
-// Members lists a vault's members, for any member including pending ones.
+// Members lists a vault's members, for any member including pending ones,
+// and after them the chain's members whose accounts were deleted, marked
+// as such.
 func (s *Service) Members(vaultID, userID string) ([]Member, error) {
-	if _, _, err := s.Access(vaultID, userID); err != nil {
-		return nil, err
-	}
-	rows, err := s.st.DB.Query(`SELECT m.user_id, u.email, m.role, m.status FROM members m JOIN users u ON u.id = m.user_id WHERE m.vault_id = ? ORDER BY (m.role = 'owner') DESC, u.email`, vaultID)
+	tx, err := s.st.DB.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer tx.Rollback()
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM members WHERE vault_id = ? AND user_id = ?`, vaultID, userID).Scan(&n); err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, ErrNotFound
+	}
 	out := []Member{}
-	for rows.Next() {
+	err = eachRow(tx, func(rows *sql.Rows) error {
 		var m Member
 		if err := rows.Scan(&m.UserID, &m.Email, &m.Role, &m.Status); err != nil {
-			return nil, err
+			return err
 		}
 		out = append(out, m)
+		return nil
+	}, `SELECT m.user_id, u.email, m.role, m.status FROM members m JOIN users u ON u.id = m.user_id WHERE m.vault_id = ? ORDER BY (m.role = 'owner') DESC, u.email`, vaultID)
+	if err != nil {
+		return nil, err
 	}
-	return out, rows.Err()
+	gone, err := deletedMembers(tx, vaultID)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(gone))
+	for id := range gone {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		out = append(out, Member{UserID: id, Role: gone[id], Status: "active", Deleted: true})
+	}
+	return out, nil
 }

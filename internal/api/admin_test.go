@@ -68,6 +68,10 @@ func TestAdminEndpointsNeedAdmin(t *testing.T) {
 	routes := []struct{ method, path string }{
 		{"GET", "/admin/users"},
 		{"PATCH", "/admin/users/" + a.userID},
+		{"GET", "/admin/users/" + b.userID + "/delete-preview"},
+		// As a, its own account (refused as self); as b, a's without the
+		// confirmation (refused as such).
+		{"DELETE", "/admin/users/" + a.userID},
 		{"GET", "/admin/settings"},
 		{"PATCH", "/admin/settings"},
 		{"GET", "/admin/housekeeping/preview"},

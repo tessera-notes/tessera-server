@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -37,6 +38,43 @@ func (s *Server) routeAdmin() {
 			s.hub.DropUser(id)
 		}
 		writeJSON(w, http.StatusOK, u)
+	}))
+	s.mux.HandleFunc("GET /api/v1/admin/users/{id}/delete-preview", s.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		p, err := s.admin.DeletePreview(r.Context(), r.PathValue("id"))
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, p)
+	}))
+	s.mux.HandleFunc("DELETE /api/v1/admin/users/{id}", s.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			ConfirmEmail string `json:"confirmEmail"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		id := r.PathValue("id")
+		d, err := s.admin.DeleteUser(r.Context(), session(r).UserID, id, in.ConfirmEmail)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		// The sessions are gone; their sockets close now.
+		s.hub.DropUser(id)
+		// The rows are gone: the files follow, as housekeeping's do, even if
+		// the admin stops waiting. Files left (blob deletion paused, a disk
+		// error, a crash) have no rows, so a later sweep removes them.
+		files := make([]housekeeping.File, len(d.Files))
+		for i, f := range d.Files {
+			files[i] = housekeeping.File{Vault: f.Vault, ID: f.ID}
+		}
+		left, diskErrs, err := housekeeping.RemoveFiles(s.life, s.store, s.blobs, files, time.Now())
+		if err != nil || len(diskErrs) > 0 {
+			s.log.Warn("deleted account's blob files not all removed", "err", errors.Join(append(diskErrs, err)...))
+		}
+		s.log.Info("account deleted", "user", id, "vaults", len(d.Vaults), "blobs", len(d.Files), "filesLeft", left)
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	s.mux.HandleFunc("GET /api/v1/admin/settings", s.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
 		set, err := s.admin.Settings()
