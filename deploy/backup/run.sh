@@ -28,6 +28,11 @@ unset TESSERA_BACKUP_TOKEN
 # The server keeps the blobs a copy refers to for an hour. A backup that
 # took longer than this may lack some of them.
 MAX_SECONDS=3300
+# How long after a scheduled run failed it is tried once more.
+RETRY_SECONDS=${TESSERA_BACKUP_RETRY_SECONDS:-3600}
+# A run's exit status: 1, or 7 when trying again cannot help.
+FOR_GOOD=7
+FAIL_STATUS=1
 
 export RESTIC_REPOSITORY="$REPO"
 export RESTIC_PASSWORD_FILE="$PASSWORD_FILE"
@@ -56,7 +61,13 @@ rs() {
 fail() {
 	printf '%s\n' "$*" | redact >"$WORK/error"
 	log "failed: $(cat "$WORK/error")" >&2
-	exit 1
+	exit "$FAIL_STATUS"
+}
+
+# fail_for_good is fail for what stays wrong until someone changes it.
+fail_for_good() {
+	FAIL_STATUS=$FOR_GOOD
+	fail "$@"
 }
 
 # try runs a command, keeping its output in $WORK/out and $WORK/err and
@@ -65,6 +76,8 @@ try() {
 	"$@" >"$WORK/out" 2>"$WORK/err"
 	code=$?
 	redact <"$WORK/err" >&2
+	# restic's status for a wrong password.
+	[ "$code" -ne 12 ] || FAIL_STATUS=$FOR_GOOD
 	return "$code"
 }
 
@@ -98,7 +111,7 @@ report() {
 }
 
 check_config() {
-	[ -n "$REPO" ] || fail "TESSERA_BACKUP_REPO is not set"
+	[ -n "$REPO" ] || fail_for_good "TESSERA_BACKUP_REPO is not set"
 	readable "$PASSWORD_FILE" "password file"
 	case $REPO in
 	sftp:*)
@@ -110,7 +123,7 @@ check_config() {
 
 readable() {
 	[ -f "$1" ] && [ -r "$1" ] && [ -s "$1" ] ||
-		fail "the $2 is missing, empty or not readable by user $(id -u) (see the guide)"
+		fail_for_good "the $2 is missing, empty or not readable by user $(id -u) (see the guide)"
 }
 
 # open_repository checks that the repository answers, and creates it on the
@@ -122,7 +135,7 @@ open_repository() {
 	0) ;;
 	10)
 		if [ "$(cat "$STATE/repository" 2>/dev/null)" = "$REPO" ]; then
-			fail "the backup repository that was here before is gone; check the other machine (the guide says how to start a new one)"
+			fail_for_good "the backup repository that was here before is gone; check the other machine (the guide says how to start a new one)"
 		fi
 		log "creating the backup repository"
 		step "creating the repository" rs init
@@ -140,8 +153,8 @@ request_copy() {
 		fail "cannot reach the server: $(why)"
 	case $status in
 	200) ;;
-	401) fail "the server refused the backup token; restart both containers after changing it" ;;
-	404) fail "the server has no TESSERA_BACKUP_TOKEN; run docker compose up -d" ;;
+	401) fail_for_good "the server refused the backup token; restart both containers after changing it" ;;
+	404) fail_for_good "the server has no TESSERA_BACKUP_TOKEN; run docker compose up -d" ;;
 	409) fail "the server is busy with another backup or restore" ;;
 	*) fail "the server could not copy its database (HTTP $status); see its log" ;;
 	esac
@@ -171,8 +184,10 @@ do_backup() {
 			--exclude '.upload-*' --exclude '.tessera-backup-*' "$@"
 		result=$?
 		jq -r 'select(.message_type == "summary") | .snapshot_id // empty' "$WORK/out" >"$WORK/snapshot"
-		jq -r 'select(.message_type == "summary") | .total_bytes_processed // 0' "$WORK/out" >"$WORK/bytes"
+		jq -r 'select(.message_type == "summary") | .total_bytes_processed // empty' "$WORK/out" >"$WORK/bytes"
 		[ "$result" -eq 0 ] || fail "the backup failed (exit $result): $(why)"
+		is_id "$(cat "$WORK/snapshot")" || fail "restic reported no snapshot id, so the backup cannot be confirmed"
+		is_number "$(cat "$WORK/bytes")" || fail "restic reported no size, so the backup cannot be confirmed"
 		[ $(($(date +%s) - started)) -gt "$MAX_SECONDS" ] || break
 		[ "$attempt" -lt 2 ] ||
 			fail "the backup takes longer than the hour the server keeps deleted blobs, so it may be incomplete"
@@ -185,6 +200,18 @@ do_backup() {
 		--keep-daily 7 --keep-weekly 4 --keep-monthly 6 --prune
 }
 
+is_id() {
+	case $1 in
+	'' | *[!0-9a-f]*) return 1 ;;
+	esac
+}
+
+is_number() {
+	case $1 in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+}
+
 # do_drill restores the latest backup and checks that a server could start
 # from it: the database passes restore's checks and every blob it refers to
 # is there.
@@ -193,9 +220,13 @@ do_drill() {
 	check_config
 	try rs cat config || fail "cannot open the backup repository (exit $code): $(why)"
 	step "removing old locks" rs unlock
-	step "listing the backups" rs snapshots --json --host tessera --tag tessera
-	id=$(jq -r 'sort_by(.time) | last | .id // empty' "$WORK/out")
-	[ -n "$id" ] || fail "there is no backup to check yet"
+	# restic picks the newest; it compares times, not their text.
+	if ! try rs snapshots latest --json --host tessera --tag tessera; then
+		! grep -q 'no snapshot matched' "$WORK/err" || fail "there is no backup to check yet"
+		fail "listing the backups failed (exit $code): $(why)"
+	fi
+	id=$(jq -r 'last | .id // empty' "$WORK/out")
+	is_id "$id" || fail "there is no backup to check yet"
 	printf '%s\n' "$id" >"$WORK/snapshot"
 	rm -rf "$DRILL"
 	mkdir -p "$DRILL/check" || fail "cannot make $DRILL"
@@ -207,10 +238,11 @@ do_drill() {
 	for f in "$restored"/backup/tessera-*.db; do
 		[ ! -f "$f" ] || db=$f
 	done
-	[ -n "$db" ] || fail "the backup holds no database"
+	[ -n "$db" ] || fail_for_good "the backup holds no database"
 	# The check works on a copy of the database, made in TMPDIR.
-	step "checking the restored database" env TMPDIR="$DRILL/check" \
-		tessera-server restore --check-only "$db" --blobs-list "$DRILL/blobs.txt"
+	try env TMPDIR="$DRILL/check" \
+		tessera-server restore --check-only "$db" --blobs-list "$DRILL/blobs.txt" ||
+		fail_for_good "checking the restored database failed (exit $code): $(why)"
 	total=0
 	missing=0
 	first=
@@ -222,7 +254,7 @@ do_drill() {
 		fi
 	done <"$DRILL/blobs.txt"
 	[ "$missing" -eq 0 ] ||
-		fail "$missing of $total files the database refers to are missing from the backup, such as blob $first"
+		fail_for_good "$missing of $total files the database refers to are missing from the backup, such as blob $first"
 	log "snapshot $id restores: the database passes its checks and all $total blobs are there"
 }
 
@@ -253,7 +285,9 @@ run() {
 	snapshot=$(cat "$WORK/snapshot" 2>/dev/null)
 	bytes=$(cat "$WORK/bytes" 2>/dev/null)
 	rm -rf "$WORK"
-	if ! report "$kind" "$ok" "${bytes:-0}" "$snapshot" "$error"; then
+	is_id "$snapshot" || snapshot=
+	is_number "$bytes" || bytes=0
+	if ! report "$kind" "$ok" "$bytes" "$snapshot" "$error"; then
 		log "could not report the $kind to the server" >&2
 		return 1
 	fi
@@ -279,6 +313,40 @@ give_up() {
 	exit 1
 }
 
+# retry_later notes that a scheduled backup or drill is to be run again.
+retry_later() {
+	echo $(($(date +%s) + RETRY_SECONDS)) >"$STATE/retry-$1" || give_up "cannot write in $STATE"
+}
+
+forget_retry() {
+	rm -f "$STATE/retry-$1" || give_up "cannot write in $STATE"
+}
+
+# attempt is a scheduled run. One that is killed, or fails for a reason that
+# may pass, is run once more an hour later.
+attempt() {
+	# Noted before the run, so that it is there when the run is killed.
+	retry_later "$1"
+	run "$1"
+	case $? in
+	0 | "$FOR_GOOD") forget_retry "$1" ;;
+	*)
+		retry_later "$1"
+		log "trying the $1 again later"
+		;;
+	esac
+}
+
+# retry runs what attempt noted, once its time has come.
+retry() {
+	[ -f "$STATE/retry-$1" ] || return 0
+	due=$(cat "$STATE/retry-$1")
+	[ "$(date +%s)" -ge "${due:-0}" ] || return 0
+	# Removed first: there is one retry, also when it is killed.
+	forget_retry "$1"
+	run "$1"
+}
+
 # schedule sleeps until TESSERA_BACKUP_TIME each day. A night missed because
 # the machine was off is made up at the next start. The drill follows the
 # first backup of a month.
@@ -302,13 +370,15 @@ schedule() {
 		if [ "$(date +%H%M)" -ge "$at" ] && [ "$(cat "$STATE/last-night")" != "$today" ]; then
 			# Noted first, so a run that is killed is not repeated in a loop.
 			echo "$today" >"$STATE/last-night" || give_up "cannot write in $STATE"
-			run backup
+			attempt backup
 			month=$(date +%Y-%m)
 			if [ "$(cat "$STATE/drill-month")" != "$month" ]; then
 				echo "$month" >"$STATE/drill-month" || give_up "cannot write in $STATE"
-				run drill
+				attempt drill
 			fi
 		fi
+		retry backup
+		retry drill
 		sleep 30 &
 		wait $!
 	done
@@ -329,7 +399,15 @@ case ${1:-} in
 	;;
 restic)
 	shift
-	rs "$@"
+	# The same lock as a run's: a run removes old locks in the repository,
+	# and must not meet this command's.
+	(
+		flock -n 9 || {
+			log "waiting for the run in progress" >&2
+			flock 9 || exit 1
+		}
+		rs "$@"
+	) 9>"$STATE/lock"
 	;;
 *)
 	echo "usage: run.sh [--now | --drill-now | restic ...]" >&2

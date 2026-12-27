@@ -18,7 +18,7 @@ sftp_image=$p-sftp
 tmp=$(mktemp -d) || exit 1
 
 cleanup() {
-	docker rm -f "$p-loop" "$p-server" "$p-sftp" >/dev/null 2>&1
+	docker rm -f "$p-loop" "$p-busy" "$p-holder" "$p-server" "$p-sftp" >/dev/null 2>&1
 	docker volume rm "$p-data" "$p-state" "$p-secrets" "$p-repo" >/dev/null 2>&1
 	docker network rm "$net" >/dev/null 2>&1
 	docker image rm "$backup_image" "$server_image" "$sftp_image" >/dev/null 2>&1
@@ -162,6 +162,42 @@ docker exec "$p-sftp" mv /srv/tessera-backups/repo /srv/tessera-backups/away || 
 bk --now && die "a new repository quietly replaced the old one"
 expect '.lastBackup.ok == false and (.lastBackup.error | test("is gone"))'
 docker exec "$p-sftp" mv /srv/tessera-backups/away /srv/tessera-backups/repo || die "moving back"
+
+echo "a refused token"
+extra="-e TESSERA_BACKUP_TOKEN=$(random 48 | tr -d '_-')"
+bk --now && die "the backup with a wrong token passed"
+extra=
+grep -q 'refused the backup token' "$tmp/run.log" || die "no word of the refused token"
+# The report is refused too, which the log must say.
+grep -q 'could not report' "$tmp/run.log" || die "no word of the refused report"
+
+echo "a server busy with another backup"
+# Holds the server's own backup lock, so the copy endpoint answers 409.
+docker run -d --name "$p-busy" --user 65532:65532 -v "$p-data:/data" \
+	--entrypoint flock "$backup_image" /data/backup.lock sleep 300 >/dev/null || die "lock holder"
+sleep 3
+bk --now && die "the backup passed while the server was busy"
+expect '.lastBackup.ok == false and (.lastBackup.error | test("busy"))'
+docker rm -f "$p-busy" >/dev/null || die "lock holder"
+
+echo "removing old backups fails"
+# A second restic in the middle of a backup: a new backup can still be
+# saved, but forget cannot lock the repository.
+docker run -d --name "$p-holder" --network "$net" --hostname tessera-holder -v "$p-secrets:/secrets:ro" \
+	-e RESTIC_REPOSITORY=sftp:tessera-backup@backup-target:/srv/tessera-backups/repo \
+	-e RESTIC_PASSWORD_FILE=/secrets/password --entrypoint sh "$backup_image" -c \
+	'sleep 90 | restic -o "sftp.args=-i /secrets/ssh_key -o UserKnownHostsFile=/secrets/known_hosts" backup --stdin --host other --tag other' \
+	>/dev/null || die "second restic"
+n=0
+until bk restic list locks --no-lock && grep -Eq '^[0-9a-f]{64}$' "$tmp/run.log"; do
+	n=$((n + 1))
+	[ "$n" -lt 30 ] || die "the second restic took no lock"
+	sleep 1
+done
+bk --now && die "the run passed although old backups could not be removed"
+expect '.lastBackup.ok == false and (.lastBackup.error | test("removing old ones failed")) and (.lastBackup.snapshot | length > 0)'
+docker wait "$p-holder" >/dev/null
+docker rm "$p-holder" >/dev/null
 
 echo "the schedule"
 curl_ -X POST "$api/admin/backup-status" -H "Authorization: Bearer $token" \

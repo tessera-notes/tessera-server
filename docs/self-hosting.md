@@ -389,11 +389,11 @@ In the app, Settings, Sync, **Server admin** shows the last backup and the last 
 
 Look there now and then. The details are in `docker compose logs backup`.
 
-The restore check runs after the first backup of each month. A night missed because the server was off is made up when it starts again. A failed run is not repeated until the next night, or the next month for the check, so after fixing the cause run the commands of step 7.
+The restore check runs after the first backup of each month. A night missed because the server was off is made up when it starts again. A scheduled run that was interrupted, or failed for a reason that may pass (such as the other machine being unreachable), is tried once more an hour later. Otherwise the next try is the next night, or the next month for the check, so after fixing the cause run the commands of step 7.
 
 ### Good to know about these backups
 
-- `docker compose run --rm backup restic snapshots` lists the backups. Any other `restic` command works the same way.
+- `docker compose run --rm backup restic snapshots` lists the backups. Any other `restic` command works the same way. It waits while a backup is running, and a backup waits for it.
 - If the backups on the other machine are deleted, or its disk is replaced, the container reports a failure rather than quietly starting over. Once you know why, start again with `docker compose run --rm backup restic init`.
 - Whoever controls this server can also delete its backups, because the SSH key can remove files. To protect against that, take filesystem snapshots of the folder on the other machine. restic's [rest-server](https://github.com/restic/rest-server) with `--append-only` is an advanced alternative that this container does not support as it is: removing old backups would be refused and reported as a failure.
 - restic also supports cloud storage. This guide and its tests cover SSH only.
@@ -433,13 +433,14 @@ A restore brings back the server as it was at the backup. Anyone removed from a 
 # 1. Stop the server and the backups.
 docker compose stop server backup
 
-# 2. Pick a backup. The newest is at the bottom.
-docker compose run --rm --no-deps backup restic snapshots
+# 2. List the backups. The newest is at the bottom.
+docker compose run --rm --no-deps backup restic snapshots --host tessera --tag tessera
 
-# 3. Fetch it. "latest" is the newest; or give an ID from the list.
+# 3. Fetch one: put its ID, from the first column, in place of 1a2b3c4d.
+snapshot=1a2b3c4d
 docker volume create tessera_restore
 docker compose run --rm --no-deps -v tessera_restore:/restore backup \
-  restic restore latest --host tessera --tag tessera --target /restore
+  restic restore "$snapshot" --target /restore
 
 # 4. Copy it into the server's volume, owned by the server's user.
 docker run --rm -v tessera_data:/data -v tessera_restore:/restore:ro alpine sh -c '
@@ -456,9 +457,29 @@ docker compose up -d
 docker volume rm tessera_restore
 ```
 
+**Which one to pick:** the newest from **before** the data was lost or damaged. A backup of an emptied server can be newer than the good ones; its size in the list is much smaller.
+
 Then remove the files the restore left, as shown at the end of the next part.
 
-**On a new machine**, set up the server as above, then repeat steps 2 to 6 of [Automatic backups](#automatic-backups) with one difference: in step 2, put your saved password into `backup-secrets/password` instead of making a new one. The key is new, so step 3 replaces the old one. Then run `docker compose up --build --no-start`, and follow the restore commands above from their step 2. **Do not start the new server or its backups before restoring**: a backup of the empty server would become the newest one. If that happened, give the ID of an older one instead of `latest`.
+#### On a new machine
+
+If the old machine is lost, set the new one up **without starting anything** until the restore is done. A new, empty server would back itself up at night, and that empty backup would then be the newest.
+
+1. [Get the code](#get-the-code) and fill in `.env` for your recipe, but skip every `docker compose up`.
+2. Do steps 2 to 5 of [Automatic backups](#automatic-backups), with one difference in step 2: do **not** make a new password. Run these instead, and paste your saved password into the file:
+   ```sh
+   mkdir -m 700 backup-secrets
+   ssh-keygen -t ed25519 -N "" -C tessera-backup -f backup-secrets/ssh_key
+   install -m 600 /dev/null backup-secrets/password
+   nano backup-secrets/password
+   ```
+   The key is new, so the line you add in step 3 replaces the old one.
+3. Do only the `.env` part of step 6, and `chmod 600 .env`. Do **not** run `docker compose up -d`.
+4. Build the containers without starting them:
+   ```sh
+   docker compose up --build --no-start
+   ```
+5. Run the restore commands above from their step 2. Their step 6 starts everything.
 
 ### From a backup made by hand
 
