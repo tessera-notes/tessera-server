@@ -3,6 +3,7 @@ package config
 import (
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -57,6 +58,25 @@ func TestRetentionSeconds(t *testing.T) {
 		t.Setenv("TESSERA_RETENTION_SECONDS", bad)
 		if _, err := Load(); err == nil {
 			t.Errorf("%q was accepted", bad)
+		}
+	}
+}
+
+func TestUpperBounds(t *testing.T) {
+	t.Setenv("TESSERA_RETENTION_DAYS", "36500")
+	t.Setenv("TESSERA_MAX_FILE_MB", "1048576")
+	if c, err := Load(); err != nil || c.RetentionDays != 36500 || c.MaxFileMB != 1048576 {
+		t.Fatalf("the largest values: %d %d %v", c.RetentionDays, c.MaxFileMB, err)
+	}
+	t.Setenv("TESSERA_RETENTION_DAYS", "36501")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "at most 36500") {
+		t.Errorf("retention over the limit: %v", err)
+	}
+	t.Setenv("TESSERA_RETENTION_DAYS", "")
+	for _, bad := range []string{"1048577", "9223372036854775807"} {
+		t.Setenv("TESSERA_MAX_FILE_MB", bad)
+		if _, err := Load(); err == nil || !strings.Contains(err.Error(), "at most 1048576") {
+			t.Errorf("max file %s: %v", bad, err)
 		}
 	}
 }

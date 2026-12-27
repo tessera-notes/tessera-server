@@ -39,6 +39,14 @@ type Config struct {
 // quota in bytes never overflows.
 const MaxQuotaMB = 1 << 30
 
+// MaxRetentionDays (100 years) and MaxFileMB (a terabyte) bound the
+// environment's values, so that durations and sizes in bytes never
+// overflow.
+const (
+	MaxRetentionDays = 36500
+	MaxFileMB        = 1 << 20
+)
+
 // Retention is how long housekeeping keeps replaced versions:
 // RetentionDays, or the test-only RetentionSeconds when it is set.
 func (c Config) Retention() time.Duration {
@@ -80,6 +88,9 @@ func Load() (Config, error) {
 		if err != nil || n < 1 {
 			return c, fmt.Errorf("TESSERA_MAX_FILE_MB must be a positive number, not %q", v)
 		}
+		if n > MaxFileMB {
+			return c, fmt.Errorf("TESSERA_MAX_FILE_MB must be at most %d (a terabyte), not %q", MaxFileMB, v)
+		}
 		c.MaxFileMB = n
 	}
 	if v := os.Getenv("TESSERA_DEFAULT_QUOTA_MB"); v != "" {
@@ -93,6 +104,9 @@ func Load() (Config, error) {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
 			return c, fmt.Errorf("TESSERA_RETENTION_DAYS must be a positive number, not %q", v)
+		}
+		if n > MaxRetentionDays {
+			return c, fmt.Errorf("TESSERA_RETENTION_DAYS must be at most %d (100 years), not %q", MaxRetentionDays, v)
 		}
 		c.RetentionDays = n
 	}
