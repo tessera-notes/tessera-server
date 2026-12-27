@@ -21,8 +21,8 @@ const backupPause = time.Hour
 
 // backup copies the database of dataDir, which may be in use, to dest. Blob
 // deletion is paused meanwhile and for backupPause afterwards, so the blobs
-// the copy references stay until they are copied too. A failed backup lifts
-// the pause.
+// the copy references stay until they are copied too. A failed backup puts
+// back the pause there was before it, if any (an earlier backup's).
 func backup(ctx context.Context, dataDir, dest string) (err error) {
 	release, err := lockFile(filepath.Join(dataDir, backupLock))
 	if errors.Is(err, errLocked) {
@@ -40,6 +40,10 @@ func backup(ctx context.Context, dataDir, dest string) (err error) {
 		return err
 	}
 	defer st.Close()
+	previous, err := st.Setting(housekeeping.KeyBlobDeletesPausedUntil)
+	if err != nil {
+		return err
+	}
 	pause := func() error {
 		until := strconv.FormatInt(time.Now().Add(backupPause).Unix(), 10)
 		return st.SetSetting(housekeeping.KeyBlobDeletesPausedUntil, until)
@@ -51,7 +55,13 @@ func backup(ctx context.Context, dataDir, dest string) (err error) {
 		if err == nil {
 			return
 		}
-		if _, e := st.DB.Exec(`DELETE FROM settings WHERE key = ?`, housekeeping.KeyBlobDeletesPausedUntil); e != nil {
+		var e error
+		if previous == "" {
+			_, e = st.DB.Exec(`DELETE FROM settings WHERE key = ?`, housekeeping.KeyBlobDeletesPausedUntil)
+		} else {
+			e = st.SetSetting(housekeeping.KeyBlobDeletesPausedUntil, previous)
+		}
+		if e != nil {
 			err = errors.Join(err, fmt.Errorf("blob deletion stays paused for an hour: %w", e))
 		}
 	}()

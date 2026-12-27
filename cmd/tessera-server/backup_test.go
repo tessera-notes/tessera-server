@@ -230,17 +230,42 @@ func TestBackupConsistentWhileServing(t *testing.T) {
 	if now, _ := os.ReadFile(dest); !bytes.Equal(was, now) {
 		t.Fatal("the earlier backup changed")
 	}
-	// A failure leaves no pause behind.
+	// A failure leaves the pause of the backup before it.
 	if code, out := cli("backup", filepath.Join(dir, "missing", "x.db")); code != 1 || out == "" {
 		t.Fatalf("missing folder: %d %s", code, out)
 	}
-	if v, _ := live.Setting(pauseKey); v != "" {
-		t.Fatal("a failed backup left the pause set")
+	if v, _ := live.Setting(pauseKey); v != fmt.Sprint(after) {
+		t.Fatalf("a failed backup changed the earlier pause to %q", v)
 	}
 	for _, args := range [][]string{{"backup"}, {"backup", "a", "b"}, {"restore"}} {
 		if code, out := cli(args...); code != 2 || !strings.Contains(out, "usage") {
 			t.Fatalf("%v: %d %s", args, code, out)
 		}
+	}
+}
+
+func TestFailedBackupKeepsAnEarlierPause(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TESSERA_DATA_DIR", dir)
+	st := openStore(t, filepath.Join(dir, "tessera.db"))
+	// Another backup's pause, still running.
+	earlier := fmt.Sprint(time.Now().Add(40 * time.Minute).Unix())
+	if err := st.SetSetting(pauseKey, earlier); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := cli("backup", filepath.Join(dir, "missing", "x.db")); code != 1 || out == "" {
+		t.Fatalf("missing folder: %d %s", code, out)
+	}
+	if v, _ := st.Setting(pauseKey); v != earlier {
+		t.Fatalf("the earlier pause became %q, want %q", v, earlier)
+	}
+	// Without an earlier pause, a failure leaves none.
+	exec(t, st, `DELETE FROM settings WHERE key = ?`, pauseKey)
+	if code, out := cli("backup", filepath.Join(dir, "missing", "x.db")); code != 1 || out == "" {
+		t.Fatalf("missing folder: %d %s", code, out)
+	}
+	if v, _ := st.Setting(pauseKey); v != "" {
+		t.Fatalf("a failed backup left the pause %q", v)
 	}
 }
 
