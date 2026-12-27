@@ -210,8 +210,8 @@ type User struct {
 	ID      string `json:"id"`
 	Email   string `json:"email"`
 	Created int64  `json:"created"`
-	// LastSeen is the newest last_seen of the user's devices, 0 when it has
-	// none.
+	// LastSeen is when the account last signed in or made a request (at
+	// most a minute off), 0 when never. Disabling and restores keep it.
 	LastSeen   int64 `json:"lastSeen"`
 	OwnedBytes int64 `json:"ownedBytes"`
 	// QuotaMB is nil when the default applies.
@@ -220,8 +220,7 @@ type User struct {
 	Admin    bool   `json:"admin"`
 }
 
-const userSelect = `SELECT u.id, u.email, u.created, COALESCE((SELECT MAX(d.last_seen) FROM devices d WHERE d.user_id = u.id), 0),
-	u.owned_bytes, u.quota_mb, u.disabled, u.is_admin FROM users u`
+const userSelect = `SELECT u.id, u.email, u.created, u.last_seen, u.owned_bytes, u.quota_mb, u.disabled, u.is_admin FROM users u`
 
 type scanner interface{ Scan(...any) error }
 

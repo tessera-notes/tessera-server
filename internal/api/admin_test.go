@@ -486,3 +486,47 @@ func TestVaultInviteAdmitsOneSignup(t *testing.T) {
 		t.Fatalf("after a failed sign-up: %d %s", r.status, r.raw)
 	}
 }
+
+func TestLastActiveSurvivesDisablingAndIsWrittenAtMostOnceAMinute(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("admin@example.com")
+	b := s.signup("b@example.com")
+	setSeen := func(ms int64) {
+		t.Helper()
+		if _, err := s.store.DB.Exec(`UPDATE users SET last_seen = ? WHERE id = ?`, ms, b.userID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seen := func() int64 {
+		t.Helper()
+		var ms int64
+		if err := s.store.DB.QueryRow(`SELECT last_seen FROM users WHERE id = ?`, b.userID).Scan(&ms); err != nil {
+			t.Fatal(err)
+		}
+		return ms
+	}
+	now := time.Now().UnixMilli()
+	// Seen 30 seconds ago: a request does not write it again.
+	setSeen(now - 30_000)
+	s.do("GET", "/me", b.token, nil)
+	if got := seen(); got != now-30_000 {
+		t.Fatalf("written again within a minute: %d", got)
+	}
+	// Over a minute ago: it is.
+	setSeen(now - 61_000)
+	s.do("GET", "/me", b.token, nil)
+	if got := seen(); got < now {
+		t.Fatalf("not written after a minute: %d (now %d)", got, now)
+	}
+	last := s.adminUsers(a)["b@example.com"]["lastSeen"].(float64)
+	if last < float64(now) {
+		t.Fatalf("lastSeen in the list: %v", last)
+	}
+	// Disabling deletes the devices, not when the account was last active.
+	if r := s.patchUser(a, b.userID, map[string]any{"disabled": true}); r.status != 200 || r.body["lastSeen"] != last {
+		t.Fatalf("disable: %d %s", r.status, r.raw)
+	}
+	if got := s.adminUsers(a)["b@example.com"]["lastSeen"]; got != last {
+		t.Fatalf("lastSeen after disabling: %v, want %v", got, last)
+	}
+}

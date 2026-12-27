@@ -329,6 +329,9 @@ func newSession(tx *sql.Tx, userID string, d Device) (Session, error) {
 	if _, err := tx.Exec(`INSERT INTO sessions (token_hash, user_id, device_id, created, last_seen) VALUES (?,?,?,?,?)`, secret.TokenHash(sess.Token), userID, sess.DeviceID, now, now); err != nil {
 		return Session{}, err
 	}
+	if _, err := tx.Exec(`UPDATE users SET last_seen = ? WHERE id = ?`, now, userID); err != nil {
+		return Session{}, err
+	}
 	return sess, nil
 }
 
@@ -414,6 +417,9 @@ func (s *Service) Authenticate(token string) (Session, error) {
 	}
 	now := store.Now()
 	_, _ = s.st.DB.Exec(`UPDATE devices SET last_seen = ? WHERE id = ? AND last_seen < ?`, now, sess.DeviceID, now-30_000)
+	// The account's own time, for the admin list, is written at most once
+	// a minute.
+	_, _ = s.st.DB.Exec(`UPDATE users SET last_seen = ? WHERE id = ? AND last_seen < ?`, now, sess.UserID, now-60_000)
 	return sess, nil
 }
 
