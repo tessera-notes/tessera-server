@@ -13,6 +13,7 @@ import (
 	"errors"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/tessera-notes/tessera-server/internal/config"
@@ -36,6 +37,10 @@ var (
 const (
 	KeySignupMode     = "signup_mode"
 	KeyDefaultQuotaMB = "default_quota_mb"
+	// KeyRetentionDays and KeyDeletedRetentionDays are the retention periods
+	// of replaced versions and of deleted files.
+	KeyRetentionDays        = "retention_days"
+	KeyDeletedRetentionDays = "deleted_retention_days"
 	// KeyHousekeepingLast holds the latest housekeeping report as JSON.
 	KeyHousekeepingLast = "housekeeping_last"
 )
@@ -50,8 +55,21 @@ const (
 
 // Env holds the environment's values of the admin-changeable settings.
 type Env struct {
-	SignupMode     string
-	DefaultQuotaMB int64
+	SignupMode           string
+	DefaultQuotaMB       int64
+	RetentionDays        int
+	DeletedRetentionDays int
+	// RetentionSeconds is the test-only override of both retention periods
+	// (config.Config.RetentionSeconds).
+	RetentionSeconds int
+}
+
+// EnvOf takes the environment's values from the configuration.
+func EnvOf(c config.Config) Env {
+	return Env{
+		SignupMode: c.SignupMode, DefaultQuotaMB: c.DefaultQuotaMB,
+		RetentionDays: c.RetentionDays, DeletedRetentionDays: c.DeletedRetentionDays, RetentionSeconds: c.RetentionSeconds,
+	}
 }
 
 // Service implements the admin operations.
@@ -74,6 +92,20 @@ type Value[T any] struct {
 type Settings struct {
 	SignupMode     Value[string] `json:"signupMode"`
 	DefaultQuotaMB Value[int64]  `json:"defaultQuotaMB"`
+	RetentionDays  Value[int]    `json:"retentionDays"`
+	// DeletedRetentionDays is never below RetentionDays.
+	DeletedRetentionDays Value[int] `json:"deletedRetentionDays"`
+}
+
+func validDays(n int) bool { return n >= 1 && n <= config.MaxRetentionDays }
+
+// storedDays is the value in effect of a retention setting: the stored one
+// when it parses, else the environment's.
+func storedDays(stored string, env int) Value[int] {
+	if n, err := strconv.Atoi(stored); err == nil && validDays(n) {
+		return Value[int]{n, "admin"}
+	}
+	return Value[int]{env, "env"}
 }
 
 func validMode(m string) bool { return m == "open" || m == "invite" || m == "closed" }
@@ -101,8 +133,37 @@ func (s *Service) Settings() (Settings, error) {
 	if n, err := strconv.ParseInt(quota, 10, 64); err == nil && validQuota(n) {
 		out.DefaultQuotaMB = Value[int64]{n, "admin"}
 	}
+	versions, err := s.st.Setting(KeyRetentionDays)
+	if err != nil {
+		return Settings{}, err
+	}
+	deleted, err := s.st.Setting(KeyDeletedRetentionDays)
+	if err != nil {
+		return Settings{}, err
+	}
+	out.RetentionDays = storedDays(versions, s.env.RetentionDays)
+	out.DeletedRetentionDays = storedDays(deleted, s.env.DeletedRetentionDays)
+	// The environment may have changed since a value was stored: deleted
+	// files are then kept as long as replaced versions, never less.
+	out.DeletedRetentionDays.Value = max(out.DeletedRetentionDays.Value, out.RetentionDays.Value)
 	return out, nil
 }
+
+// Periods are the retention periods in effect.
+func (s *Service) Periods() (config.Periods, error) {
+	if s.env.RetentionSeconds > 0 {
+		d := time.Duration(s.env.RetentionSeconds) * time.Second
+		return config.Periods{Versions: d, Deleted: d}, nil
+	}
+	set, err := s.Settings()
+	if err != nil {
+		return config.Periods{}, err
+	}
+	return config.Periods{Versions: Days(set.RetentionDays.Value), Deleted: Days(set.DeletedRetentionDays.Value)}, nil
+}
+
+// Days is a retention period of n days.
+func Days(n int) time.Duration { return time.Duration(n) * 24 * time.Hour }
 
 // SignupMode is the sign-up mode in effect. When the database cannot be
 // read, sign-up is closed.
@@ -150,12 +211,17 @@ func (o *Optional[T]) UnmarshalJSON(b []byte) error {
 type SettingsInput struct {
 	SignupMode     Optional[string] `json:"signupMode"`
 	DefaultQuotaMB Optional[int64]  `json:"defaultQuotaMB"`
+	RetentionDays  Optional[int]    `json:"retentionDays"`
+	// DeletedRetentionDays may not be set below RetentionDays.
+	DeletedRetentionDays Optional[int] `json:"deletedRetentionDays"`
 }
 
 // UpdateSettings stores the changed settings and returns those in effect.
 func (s *Service) UpdateSettings(ctx context.Context, in SettingsInput) (Settings, error) {
 	if in.SignupMode.Set && !in.SignupMode.Null && !validMode(in.SignupMode.Value) ||
-		in.DefaultQuotaMB.Set && !in.DefaultQuotaMB.Null && !validQuota(in.DefaultQuotaMB.Value) {
+		in.DefaultQuotaMB.Set && !in.DefaultQuotaMB.Null && !validQuota(in.DefaultQuotaMB.Value) ||
+		in.RetentionDays.Set && !in.RetentionDays.Null && !validDays(in.RetentionDays.Value) ||
+		in.DeletedRetentionDays.Set && !in.DeletedRetentionDays.Null && !validDays(in.DeletedRetentionDays.Value) {
 		return Settings{}, ErrBadRequest
 	}
 	tx, err := s.st.DB.BeginTx(ctx, nil)
@@ -169,10 +235,39 @@ func (s *Service) UpdateSettings(ctx context.Context, in SettingsInput) (Setting
 	if err := setTx(tx, KeyDefaultQuotaMB, in.DefaultQuotaMB, func(v int64) string { return strconv.FormatInt(v, 10) }); err != nil {
 		return Settings{}, err
 	}
+	if err := setTx(tx, KeyRetentionDays, in.RetentionDays, strconv.Itoa); err != nil {
+		return Settings{}, err
+	}
+	if err := setTx(tx, KeyDeletedRetentionDays, in.DeletedRetentionDays, strconv.Itoa); err != nil {
+		return Settings{}, err
+	}
+	// Judged on the values the change leaves in effect, so handing one back
+	// to the environment obeys the rule too.
+	if in.RetentionDays.Set || in.DeletedRetentionDays.Set {
+		versions, err := daysTx(tx, KeyRetentionDays, s.env.RetentionDays)
+		if err != nil {
+			return Settings{}, err
+		}
+		deleted, err := daysTx(tx, KeyDeletedRetentionDays, s.env.DeletedRetentionDays)
+		if err != nil {
+			return Settings{}, err
+		}
+		if deleted < versions {
+			return Settings{}, ErrBadRequest
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return Settings{}, err
 	}
 	return s.Settings()
+}
+
+func daysTx(tx *sql.Tx, key string, env int) (int, error) {
+	var v string
+	if err := tx.QueryRow(`SELECT value FROM settings WHERE key = ?`, key).Scan(&v); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	return storedDays(v, env).Value, nil
 }
 
 func setTx[T any](tx *sql.Tx, key string, o Optional[T], format func(T) string) error {
@@ -190,8 +285,8 @@ func setTx[T any](tx *sql.Tx, key string, o Optional[T], format func(T) string) 
 // ResetSettings removes every admin value, so the environment's apply. It
 // returns the keys it cleared.
 func (s *Service) ResetSettings() ([]string, error) {
-	keys := []string{KeySignupMode, KeyDefaultQuotaMB}
-	_, err := s.st.DB.Exec(`DELETE FROM settings WHERE key IN (?, ?)`, keys[0], keys[1])
+	keys := []string{KeySignupMode, KeyDefaultQuotaMB, KeyRetentionDays, KeyDeletedRetentionDays}
+	_, err := s.st.DB.Exec(`DELETE FROM settings WHERE key IN (?, ?, ?, ?)`, keys[0], keys[1], keys[2], keys[3])
 	return keys, err
 }
 

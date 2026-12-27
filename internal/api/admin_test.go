@@ -10,6 +10,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"github.com/tessera-notes/tessera-server/internal/admin"
 	"github.com/tessera-notes/tessera-server/internal/config"
 )
 
@@ -69,6 +70,7 @@ func TestAdminEndpointsNeedAdmin(t *testing.T) {
 		{"PATCH", "/admin/users/" + a.userID},
 		{"GET", "/admin/settings"},
 		{"PATCH", "/admin/settings"},
+		{"GET", "/admin/housekeeping/preview"},
 		{"POST", "/admin/signup-codes"},
 		{"GET", "/admin/signup-codes"},
 		{"DELETE", "/admin/signup-codes/" + b64(16)},
@@ -241,6 +243,63 @@ func TestSettingsPrecedence(t *testing.T) {
 	got = get()
 	want(got, "signupMode", "invite", "env")
 	want(got, "defaultQuotaMB", 0.0, "admin")
+}
+
+func TestRetentionSettingsRules(t *testing.T) {
+	s := newTestServer(t, func(c *config.Config) { c.RetentionDays = 20 })
+	a := s.signup("admin@example.com")
+	want := func(versions float64, vSource string, deleted float64, dSource string) {
+		t.Helper()
+		r := s.do("GET", "/admin/settings", a.token, nil)
+		v, _ := r.body["retentionDays"].(map[string]any)
+		d, _ := r.body["deletedRetentionDays"].(map[string]any)
+		if v["value"] != versions || v["source"] != vSource || d["value"] != deleted || d["source"] != dSource {
+			t.Fatalf("settings: %s", r.raw)
+		}
+	}
+	patch := func(body map[string]any, status int) {
+		t.Helper()
+		if r := s.do("PATCH", "/admin/settings", a.token, body); r.status != status {
+			t.Fatalf("%v: %d %s", body, r.status, r.raw)
+		}
+	}
+	want(20, "env", 90, "env")
+	for _, bad := range []map[string]any{
+		{"retentionDays": 0}, {"retentionDays": 36501}, {"retentionDays": "5"}, {"deletedRetentionDays": 36501},
+		{"deletedRetentionDays": 19}, {"retentionDays": 91},
+		{"retentionDays": 50, "deletedRetentionDays": 49},
+		// A refused change keeps none of the others.
+		{"signupMode": "closed", "retentionDays": 91},
+	} {
+		patch(bad, 400)
+	}
+	want(20, "env", 90, "env")
+	if r := s.do("GET", "/admin/settings", a.token, nil); r.body["signupMode"].(map[string]any)["source"] != "env" {
+		t.Fatalf("a refused change was kept: %s", r.raw)
+	}
+	patch(map[string]any{"retentionDays": 100, "deletedRetentionDays": 100}, 200)
+	want(100, "admin", 100, "admin")
+	// Handing one back to the environment must keep the rule too.
+	patch(map[string]any{"deletedRetentionDays": nil}, 400)
+	patch(map[string]any{"retentionDays": nil, "deletedRetentionDays": nil}, 200)
+	want(20, "env", 90, "env")
+	patch(map[string]any{"deletedRetentionDays": 20}, 200)
+	want(20, "env", 20, "admin")
+}
+
+// An environment raised past a stored value never leaves deleted files kept
+// for less than replaced versions, and other settings can still change.
+func TestStoredRetentionBelowTheEnvironment(t *testing.T) {
+	s := newTestServer(t, func(c *config.Config) { c.RetentionDays, c.DeletedRetentionDays = 60, 90 })
+	a := s.signup("admin@example.com")
+	if err := s.store.SetSetting(admin.KeyDeletedRetentionDays, "40"); err != nil {
+		t.Fatal(err)
+	}
+	r := s.do("PATCH", "/admin/settings", a.token, map[string]any{"signupMode": "closed"})
+	d, _ := r.body["deletedRetentionDays"].(map[string]any)
+	if r.status != 200 || d["value"] != 60.0 || d["source"] != "admin" {
+		t.Fatalf("settings: %d %s", r.status, r.raw)
+	}
 }
 
 func TestSignupCodeLifecycle(t *testing.T) {

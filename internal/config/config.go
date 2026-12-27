@@ -19,8 +19,11 @@ type Config struct {
 	SignupMode    string // "open", "invite" or "closed"
 	MaxFileMB     int64
 	RetentionDays int
+	// DeletedRetentionDays is how long a deleted file's older versions are
+	// kept after its deletion; never below RetentionDays.
+	DeletedRetentionDays int
 	// RetentionSeconds, from TESSERA_RETENTION_SECONDS, is a test-only
-	// override: when above 0 it replaces RetentionDays, so tests can see
+	// override: when above 0 it replaces both retention periods, so tests can see
 	// housekeeping prune versions within seconds. Never set it on a real
 	// server: replaced versions would be gone almost at once.
 	RetentionSeconds int
@@ -47,18 +50,23 @@ const (
 	MaxFileMB        = 1 << 20
 )
 
-// Retention is how long housekeeping keeps replaced versions:
-// RetentionDays, or the test-only RetentionSeconds when it is set.
-func (c Config) Retention() time.Duration {
-	if c.RetentionSeconds > 0 {
-		return time.Duration(c.RetentionSeconds) * time.Second
-	}
-	return time.Duration(c.RetentionDays) * 24 * time.Hour
+// DefaultDeletedRetentionDays applies when
+// TESSERA_DELETED_RETENTION_DAYS is unset, unless the version retention is
+// longer.
+const DefaultDeletedRetentionDays = 90
+
+// Periods are the retention periods housekeeping works with.
+type Periods struct {
+	// Versions is how long replaced versions of a file are kept.
+	Versions time.Duration
+	// Deleted is the same for a deleted file, and how long it stays in the
+	// deleted-files list. Never below Versions.
+	Deleted time.Duration
 }
 
 // Defaults returns the configuration used when no variable is set.
 func Defaults() Config {
-	return Config{Addr: ":8484", DataDir: "./data", SignupMode: "open", MaxFileMB: 200, RetentionDays: 30}
+	return Config{Addr: ":8484", DataDir: "./data", SignupMode: "open", MaxFileMB: 200, RetentionDays: 30, DeletedRetentionDays: DefaultDeletedRetentionDays}
 }
 
 // Load reads TESSERA_* variables over the defaults.
@@ -109,6 +117,22 @@ func Load() (Config, error) {
 			return c, fmt.Errorf("TESSERA_RETENTION_DAYS must be at most %d (100 years), not %q", MaxRetentionDays, v)
 		}
 		c.RetentionDays = n
+	}
+	// Left unset, it follows a longer version retention, so a server set up
+	// that way still starts.
+	c.DeletedRetentionDays = max(DefaultDeletedRetentionDays, c.RetentionDays)
+	if v := os.Getenv("TESSERA_DELETED_RETENTION_DAYS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return c, fmt.Errorf("TESSERA_DELETED_RETENTION_DAYS must be a positive number, not %q", v)
+		}
+		if n > MaxRetentionDays {
+			return c, fmt.Errorf("TESSERA_DELETED_RETENTION_DAYS must be at most %d (100 years), not %q", MaxRetentionDays, v)
+		}
+		if n < c.RetentionDays {
+			return c, fmt.Errorf("TESSERA_DELETED_RETENTION_DAYS must be at least TESSERA_RETENTION_DAYS (%d), not %q", c.RetentionDays, v)
+		}
+		c.DeletedRetentionDays = n
 	}
 	// Test-only: see RetentionSeconds.
 	if v := os.Getenv("TESSERA_RETENTION_SECONDS"); v != "" {

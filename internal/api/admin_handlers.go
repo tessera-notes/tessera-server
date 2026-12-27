@@ -2,9 +2,12 @@ package api
 
 import (
 	"net/http"
+	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/tessera-notes/tessera-server/internal/admin"
+	"github.com/tessera-notes/tessera-server/internal/config"
 	"github.com/tessera-notes/tessera-server/internal/housekeeping"
 )
 
@@ -85,12 +88,30 @@ func (s *Server) routeAdmin() {
 		if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
 			s.log.Warn("cannot lift the write deadline", "err", err)
 		}
-		rep, err := housekeeping.Run(s.life, s.store, s.blobs, time.Now(), s.cfg.Retention())
+		keep, err := s.admin.Periods()
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		rep, err := housekeeping.Run(s.life, s.store, s.blobs, time.Now(), keep)
 		if err != nil {
 			s.fail(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, rep)
+	}))
+	s.mux.HandleFunc("GET /api/v1/admin/housekeeping/preview", s.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		keep, err := s.previewPeriods(r.URL.Query())
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		p, err := housekeeping.MakePreview(r.Context(), s.store, time.Now(), keep)
+		if err != nil {
+			s.fail(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, p)
 	}))
 	s.mux.HandleFunc("GET /api/v1/admin/stats", s.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
 		st, err := s.admin.Stats()
@@ -107,4 +128,28 @@ func (s *Server) routeAdmin() {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
+}
+
+// previewPeriods are the periods in effect, with the query's retentionDays
+// and deletedRetentionDays in their place, under the same rules as the
+// settings.
+func (s *Server) previewPeriods(q url.Values) (config.Periods, error) {
+	keep, err := s.admin.Periods()
+	if err != nil {
+		return keep, err
+	}
+	for name, period := range map[string]*time.Duration{"retentionDays": &keep.Versions, "deletedRetentionDays": &keep.Deleted} {
+		if !q.Has(name) {
+			continue
+		}
+		n, err := strconv.Atoi(q.Get(name))
+		if err != nil || n < 1 || n > config.MaxRetentionDays {
+			return keep, admin.ErrBadRequest
+		}
+		*period = admin.Days(n)
+	}
+	if keep.Deleted < keep.Versions {
+		return keep, admin.ErrBadRequest
+	}
+	return keep, nil
 }

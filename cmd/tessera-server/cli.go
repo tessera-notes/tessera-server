@@ -58,7 +58,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer st.Close()
-	svc := admin.New(st, admin.Env{SignupMode: cfg.SignupMode, DefaultQuotaMB: cfg.DefaultQuotaMB})
+	svc := admin.New(st, admin.EnvOf(cfg))
 	switch cmd {
 	case "make-admin":
 		email := strings.ToLower(strings.TrimSpace(args[2]))
@@ -81,7 +81,7 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		fmt.Fprintf(stdout, "Cleared the admin settings %s; the environment's values apply again.\n", strings.Join(keys, " and "))
+		fmt.Fprintf(stdout, "Cleared the admin settings %s; the environment's values apply again.\n", strings.Join(keys, ", "))
 	}
 	return 0
 }

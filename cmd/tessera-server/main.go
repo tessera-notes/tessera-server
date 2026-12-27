@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tessera-notes/tessera-server/internal/admin"
 	"github.com/tessera-notes/tessera-server/internal/api"
 	"github.com/tessera-notes/tessera-server/internal/blobs"
 	"github.com/tessera-notes/tessera-server/internal/config"
@@ -101,7 +102,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 	hkDone := make(chan struct{})
 	go func() {
 		defer close(hkDone)
-		housekeeping.Loop(hk, st, disk, cfg.Retention(), 24*time.Hour, log)
+		housekeeping.Loop(hk, st, disk, admin.New(st, admin.EnvOf(cfg)).Periods, 24*time.Hour, log)
 	}()
 	defer func() { stopHK(); <-hkDone }()
 	go func() { errc <- srv.Serve(ln) }()
