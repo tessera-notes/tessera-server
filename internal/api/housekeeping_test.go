@@ -2,11 +2,15 @@ package api
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/tessera-notes/tessera-server/internal/admin"
 	"github.com/tessera-notes/tessera-server/internal/blobs"
+	"github.com/tessera-notes/tessera-server/internal/config"
 	"github.com/tessera-notes/tessera-server/internal/housekeeping"
 )
 
@@ -220,5 +224,48 @@ func TestHousekeepingNow(t *testing.T) {
 	}
 	if u := s.adminUsers(a)["a@example.com"]; u["ownedBytes"].(float64) != 10 {
 		t.Fatalf("owned: %v", u)
+	}
+}
+
+// adminHousekeeping asks h for a housekeeping run with the request context
+// ctx, as the signed-up admin a.
+func adminHousekeeping(h http.Handler, ctx context.Context, a account) *httptest.ResponseRecorder {
+	req := httptest.NewRequest("POST", "/api/v1/admin/housekeeping", nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer "+a.token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestAdminHousekeepingOutlivesTheRequest(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signup("admin@example.com")
+	cfg := config.Defaults()
+	cfg.DataDir = s.dataDir
+
+	// The client gave up: the run still goes to its end.
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	srv := newServer(cfg, s.store, newBlobs(cfg))
+	if rec := adminHousekeeping(srv.handler(), gone, a); rec.Code != 200 {
+		t.Fatalf("with the request gone: %d %s", rec.Code, rec.Body)
+	}
+	if last, err := housekeeping.Last(s.store); err != nil || last == nil {
+		t.Fatalf("the run did not finish: %v %v", last, err)
+	}
+
+	// Stopping the server cancels it.
+	if _, err := s.store.DB.Exec(`DELETE FROM settings WHERE key = ?`, admin.KeyHousekeepingLast); err != nil {
+		t.Fatal(err)
+	}
+	life, stop := context.WithCancel(context.Background())
+	stop()
+	srv = newServer(cfg, s.store, newBlobs(cfg))
+	srv.life = life
+	if rec := adminHousekeeping(srv.handler(), context.Background(), a); rec.Code == 200 {
+		t.Fatalf("ran after the server stopped: %s", rec.Body)
+	}
+	if last, _ := housekeeping.Last(s.store); last != nil {
+		t.Fatal("a cancelled run stored a report")
 	}
 }

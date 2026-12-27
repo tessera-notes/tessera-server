@@ -66,7 +66,9 @@ func run(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	disk := blobs.NewDisk(filepath.Join(cfg.DataDir, "blobs"))
-	public, metricsHandler := api.NewWithMetrics(cfg, st, disk)
+	// Stopping the server cancels an admin's housekeeping run, so shutdown
+	// does not wait for it.
+	public, metricsHandler := api.NewWithMetrics(ctx, cfg, st, disk)
 	srv := &http.Server{
 		Handler: public,
 		// Blob transfers and the WebSocket replace the read and write

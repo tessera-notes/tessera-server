@@ -79,7 +79,13 @@ func (s *Server) routeAdmin() {
 		writeJSON(w, http.StatusOK, codes)
 	}))
 	s.mux.HandleFunc("POST /api/v1/admin/housekeeping", s.RequireAdmin(func(w http.ResponseWriter, r *http.Request) {
-		rep, err := housekeeping.Run(r.Context(), s.store, s.blobs, time.Now(), s.cfg.Retention())
+		// A run can take longer than the response's time limit, or than
+		// the admin waits: it goes on to its end, and only stopping the
+		// server cancels it.
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Time{}); err != nil {
+			s.log.Warn("cannot lift the write deadline", "err", err)
+		}
+		rep, err := housekeeping.Run(s.life, s.store, s.blobs, time.Now(), s.cfg.Retention())
 		if err != nil {
 			s.fail(w, err)
 			return

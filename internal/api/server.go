@@ -2,6 +2,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -32,19 +33,24 @@ type Server struct {
 	log    *slog.Logger
 	// wsAuthTimeout is how long a WebSocket may take to log in.
 	wsAuthTimeout time.Duration
+	// life ends when the server stops: work that must not end with its
+	// request, such as an admin's housekeeping run, runs on it.
+	life context.Context
 }
 
 // New builds the HTTP handler.
 func New(cfg config.Config, st *store.Store, b blobs.Store) http.Handler {
-	h, _ := NewWithMetrics(cfg, st, b)
+	h, _ := NewWithMetrics(context.Background(), cfg, st, b)
 	return h
 }
 
 // NewWithMetrics builds the HTTP handler and, when cfg.Metrics is set, the
 // handler of the metrics listener; otherwise that one is nil. The metrics
-// are never part of the public handler.
-func NewWithMetrics(cfg config.Config, st *store.Store, b blobs.Store) (public, metricsHandler http.Handler) {
+// are never part of the public handler. life ends when the server stops,
+// cancelling work that outlives its request.
+func NewWithMetrics(life context.Context, cfg config.Config, st *store.Store, b blobs.Store) (public, metricsHandler http.Handler) {
 	s := newServer(cfg, st, b)
+	s.life = life
 	if cfg.Metrics == "" {
 		return s.handler(), nil
 	}
@@ -73,7 +79,7 @@ func (s *Server) gauges() (metrics.Gauges, error) {
 }
 
 func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
-	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), blobs: b, log: slog.Default(), wsAuthTimeout: 10 * time.Second}
+	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), blobs: b, log: slog.Default(), wsAuthTimeout: 10 * time.Second, life: context.Background()}
 	s.admin = admin.New(st, admin.Env{SignupMode: cfg.SignupMode, DefaultQuotaMB: cfg.DefaultQuotaMB})
 	s.auth = auth.New(st, s.admin.SignupMode)
 	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20, s.admin.DefaultQuotaMB, cfg.Retention())
