@@ -157,8 +157,8 @@ func copyChecked(src, dest string) error {
 }
 
 // checkOnly makes restore's checks of the backup at src and, unless
-// blobsList is empty, writes the ids of the blobs it references to that new
-// file, one a line. It works on a private copy and needs no data folder.
+// blobsList is empty, writes the blobs it references to that new file, one
+// path in the blobs folder a line. It works on a private copy and needs no data folder.
 func checkOnly(src, blobsList string, stdout io.Writer) error {
 	if blobsList != "" {
 		if err := backup.MustNotExist(blobsList); err != nil {
@@ -177,41 +177,42 @@ func checkOnly(src, blobsList string, stdout io.Writer) error {
 	if err := copyChecked(src, db); err != nil {
 		return err
 	}
-	ids, err := referencedBlobs(db)
+	paths, err := referencedBlobs(db)
 	if err != nil {
 		return fmt.Errorf("%s: %w", src, err)
 	}
 	if blobsList != "" {
-		if err := writeNew(blobsList, ids); err != nil {
+		if err := writeNew(blobsList, paths); err != nil {
 			return err
 		}
 	}
-	fmt.Fprintf(stdout, "%s passes the checks and references %d blobs. Nothing was restored.\n", src, len(ids))
+	fmt.Fprintf(stdout, "%s passes the checks and references %d blobs. Nothing was restored.\n", src, len(paths))
 	return nil
 }
 
-// referencedBlobs are the blob ids the changes of the database at path
-// refer to, each once, sorted.
+// referencedBlobs are the blobs the changes of the database at path refer
+// to, each once, sorted, as <vault id>/<blob id>: where blobs.Disk keeps it
+// in the blobs folder.
 func referencedBlobs(path string) ([]string, error) {
 	st, err := store.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer st.Close()
-	rows, err := st.DB.Query(`SELECT DISTINCT content_blob_id FROM changes WHERE content_blob_id IS NOT NULL ORDER BY content_blob_id`)
+	rows, err := st.DB.Query(`SELECT DISTINCT vault_id || '/' || content_blob_id AS path FROM changes WHERE content_blob_id IS NOT NULL ORDER BY path`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []string
+	var paths []string
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var p string
+		if err := rows.Scan(&p); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		paths = append(paths, p)
 	}
-	return ids, rows.Err()
+	return paths, rows.Err()
 }
 
 // writeNew writes lines to a new file, never over an existing one.

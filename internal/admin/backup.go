@@ -23,7 +23,10 @@ const (
 const (
 	warnNone   = "none"   // none was ever reported
 	warnFailed = "failed" // the last one failed
-	warnStale  = "stale"  // the last one is older than backupStale
+	// warnDrillFailed: the last restore drill failed, so the backups may
+	// not restore.
+	warnDrillFailed = "drill_failed"
+	warnStale       = "stale" // the last one is older than backupStale
 )
 
 // BackupReport is how a backup or a restore drill went.
@@ -50,8 +53,8 @@ type BackupInput struct {
 type BackupState struct {
 	LastBackup *BackupReport `json:"lastBackup"`
 	LastDrill  *BackupReport `json:"lastDrill"`
-	// Warning is about the backups, not the drills: null, "none", "failed"
-	// or "stale".
+	// Warning is null or the first that applies of "none", "failed",
+	// "drill_failed" and "stale".
 	Warning *string `json:"warning"`
 }
 
@@ -90,6 +93,8 @@ func (s *Service) Backup(now time.Time) (BackupState, error) {
 		warn = warnNone
 	case !last.OK:
 		warn = warnFailed
+	case out.LastDrill != nil && !out.LastDrill.OK:
+		warn = warnDrillFailed
 	case now.UnixMilli()-last.At > backupStale.Milliseconds():
 		warn = warnStale
 	}

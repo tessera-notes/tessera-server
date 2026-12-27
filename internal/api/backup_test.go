@@ -178,6 +178,9 @@ func TestBackupStatusStaleness(t *testing.T) {
 	// A drill is not a backup.
 	report("drill", true, 0)
 	want("none")
+	report("drill", false, 0)
+	want("none")
+	report("drill", true, 0)
 	report("backup", true, 47*time.Hour)
 	want(nil)
 	report("backup", true, 49*time.Hour)
@@ -187,6 +190,18 @@ func TestBackupStatusStaleness(t *testing.T) {
 	report("backup", false, 100*time.Hour)
 	want("failed")
 	report("backup", true, 0)
+	want(nil)
+	// A backup that may not restore is warned of too, after a failed
+	// backup and before a silent one.
+	report("drill", false, 0)
+	want("drill_failed")
+	report("backup", true, 49*time.Hour)
+	want("drill_failed")
+	report("backup", false, 0)
+	want("failed")
+	report("backup", true, 0)
+	want("drill_failed")
+	report("drill", true, 0)
 	want(nil)
 	last := backup()["lastBackup"].(map[string]any)
 	if last["ok"] != true || last["bytes"] != float64(42) || last["snapshot"] != "abc" || last["error"] != "" || last["at"].(float64) <= 0 {

@@ -618,6 +618,10 @@ func TestRestoreCheckOnlyChangesNothing(t *testing.T) {
 		exec(t, st, `INSERT INTO changes (vault_id, seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, device_id, user_id, membership_version, signature, time)
 			VALUES ('va', ?, 'f', ?, 0, 1, 0, '', ?, 'd', 'alice', 1, '', 1)`, seq+1, seq+1, blob)
 	}
+	// The same blob id in another vault is another file.
+	exec(t, st, `INSERT INTO vaults (id, owner_id, enc_name, head_seq, created) VALUES ('vb', 'alice', '', 1, 1)`)
+	exec(t, st, `INSERT INTO changes (vault_id, seq, file_id, version, base_version, epoch, deleted, meta, content_blob_id, device_id, user_id, membership_version, signature, time)
+		VALUES ('vb', 1, 'f', 1, 0, 1, 0, '', 'blob-a', 'd', 'alice', 1, '', 1)`)
 	// Uploaded but referenced by no change.
 	exec(t, st, `INSERT INTO blobs (vault_id, id, size, created) VALUES ('va', 'blob-unused', 1, 1)`)
 	src := t.TempDir()
@@ -635,7 +639,7 @@ func TestRestoreCheckOnlyChangesNothing(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("check: %d %s", code, out)
 	}
-	if b, err := os.ReadFile(list); err != nil || string(b) != "blob-a\nblob-b\n" {
+	if b, err := os.ReadFile(list); err != nil || string(b) != "va/blob-a\nva/blob-b\nvb/blob-a\n" {
 		t.Fatalf("blobs list: %q %v", b, err)
 	}
 	if code, out := cli("restore", "--check-only", backupFile); code != 0 {
