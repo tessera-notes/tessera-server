@@ -772,18 +772,21 @@ func confirmedAt(confirmed bool) any {
 
 // ConfirmRecovery records that the caller saved the recovery words that
 // recoveryAuth comes from. ErrRecoveryChanged when they are not the current
-// ones, as after new words were made on another device.
+// ones, as after new words were made on another device. Mismatches count
+// under the login rate limits, so a session cannot keep Argon2id busy.
 func (s *Service) ConfirmRecovery(ctx context.Context, sess Session, recoveryAuthB64 string) error {
 	if !decodeLen(recoveryAuthB64, 32) {
 		return ValidationError{"recoveryAuth"}
 	}
 	recovery, _ := base64.RawURLEncoding.DecodeString(recoveryAuthB64)
-	var hash string
-	if err := s.st.DB.QueryRowContext(ctx, `SELECT recovery_auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&hash); err != nil {
+	var email, hash string
+	if err := s.st.DB.QueryRowContext(ctx, `SELECT email, recovery_auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&email, &hash); err != nil {
 		return err
 	}
-	if !secret.Verify(recovery, hash) {
+	if err := s.verify(sess.IP, email, recovery, hash); errors.Is(err, ErrBadCredentials) {
 		return ErrRecoveryChanged
+	} else if err != nil {
+		return err
 	}
 	if s.afterVerify != nil {
 		s.afterVerify()

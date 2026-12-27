@@ -1,6 +1,10 @@
 package api
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/tessera-notes/tessera-server/internal/secret"
+)
 
 // confirmed is what /me says about the account's recovery words.
 func (s *testServer) confirmed(token string) bool {
@@ -243,5 +247,34 @@ func TestRecoveryReplaceCoversEveryKey(t *testing.T) {
 	if r.status != 200 || r.body["encPrivateRecovery"] != body["encPrivateRecovery"] ||
 		r.body["encNextKeyRecovery"] != body["encNextKeyRecovery"] || r.body["encPreviousKeysRecovery"] != body["encPreviousKeysRecovery"] {
 		t.Fatalf("start: %d %s", r.status, r.raw)
+	}
+}
+
+func TestRecoveryConfirmRateLimited(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signupRecoverable("a@example.com")
+	// The right words never count.
+	for i := range 12 {
+		if r := s.confirmRecovery(a.token, a.recoveryAuth); r.status != 204 {
+			t.Fatalf("match %d: %d %s", i, r.status, r.raw)
+		}
+	}
+	for i := range 10 {
+		if r := s.confirmRecovery(a.token, b64(32)); r.status != 409 {
+			t.Fatalf("mismatch %d: %d %s", i, r.status, r.raw)
+		}
+	}
+	runs := secret.Runs()
+	for _, words := range []string{b64(32), a.recoveryAuth} {
+		if r := s.confirmRecovery(a.token, words); r.status != 429 || r.body["error"] != "rate_limited" {
+			t.Fatalf("limit: %d %s", r.status, r.raw)
+		}
+	}
+	if n := secret.Runs() - runs; n != 0 {
+		t.Fatalf("a limited confirmation ran Argon2id %d times", n)
+	}
+	// The budget is the login one.
+	if r := s.login(a.account, "x"); r.status != 429 {
+		t.Fatalf("login: %d %s", r.status, r.raw)
 	}
 }
