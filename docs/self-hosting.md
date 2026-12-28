@@ -385,7 +385,8 @@ In the app, Settings, Sync, **Server admin** shows the last backup and the last 
 - **No automatic backups are set up**, if none has ever reported;
 - **The last backup failed**;
 - **The last restore check failed**;
-- **No backup in 2 days**.
+- **No backup in 2 days**;
+- **No restore check in over a month**, if the last restore check is more than 40 days old, or backups have run for 40 days without one.
 
 Look there now and then. The details are in `docker compose logs backup`.
 
