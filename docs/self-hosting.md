@@ -423,7 +423,8 @@ docker run --rm -v tessera_data:/data alpine rm /data/backup.db
 Restoring puts the whole server back to the moment of the backup:
 
 - accounts, **disabled flags and sign-up codes** come back as they were then. Accounts made since are gone, password changes are undone, and someone you disabled since is enabled again, so check the admin section afterwards;
-- **everyone is signed out** and has to log in again.
+- **everyone is signed out** and has to log in again;
+- **everyone is asked to type their recovery words again**, because words made since the backup do not work on the restored server.
 
 A restore brings back the server as it was at the backup. Anyone removed from a vault since then is a member again, and anyone who replaced their keys after losing a device is back on their old keys. Vault owners must remove those people again, and those users must replace their keys again.
 
@@ -515,7 +516,9 @@ docker run --rm -v tessera_data:/data alpine sh -c 'rm -f /data/tessera.db.befor
 
 ### What people see after a restore
 
-Everyone logs in again. A device that had already synced changes newer than the backup then shows:
+Everyone logs in again. Sync settings then asks every user to type their recovery words again, so that each person checks they hold the words the restored server takes. Anyone who no longer has those words can make new ones there.
+
+A device that had already synced changes newer than the backup then shows:
 
 > This server was restored from a backup. Reconnect this vault in Sync settings to sync again. Nothing on this device has been changed.
 

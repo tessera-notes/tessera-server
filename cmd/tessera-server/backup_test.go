@@ -321,6 +321,35 @@ func TestRestoreSignsEveryoneOut(t *testing.T) {
 	}
 }
 
+// Words confirmed before the backup may have been replaced since, and the
+// restored server takes only the backup's words: everyone is asked to type
+// them again.
+func TestRestoreAsksEveryoneToConfirmTheirRecoveryWords(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("TESSERA_DATA_DIR", dir)
+	db := filepath.Join(dir, "tessera.db")
+	st := openStore(t, db)
+	addUser(t, st, "alice")
+	addUser(t, st, "bob")
+	exec(t, st, `UPDATE users SET recovery_confirmed_at = 5`)
+	backup := filepath.Join(t.TempDir(), "backup.db")
+	if code, out := cli("backup", backup); code != 0 {
+		t.Fatalf("backup: %d %s", code, out)
+	}
+	st.Close()
+	if code, out := cli("restore", backup); code != 0 {
+		t.Fatalf("restore: %d %s", code, out)
+	}
+	got := openStore(t, db)
+	defer got.Close()
+	if n := count(t, got, `SELECT COUNT(*) FROM users WHERE recovery_confirmed_at IS NOT NULL`); n != 0 {
+		t.Errorf("%d users still have their recovery words confirmed", n)
+	}
+	if n := count(t, got, `SELECT COUNT(*) FROM users`); n != 2 {
+		t.Errorf("users after restore: %d", n)
+	}
+}
+
 func TestRestoreStartsANewGeneration(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TESSERA_DATA_DIR", dir)

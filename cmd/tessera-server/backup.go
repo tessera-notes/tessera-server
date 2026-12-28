@@ -91,7 +91,9 @@ func restore(dataDir, src string, stdout io.Writer) error {
 
 // signEveryoneOut deletes every session, device and reset token of the
 // database at path, so none revoked since the backup comes back, and the
-// pause the backup was taken under. It starts a new server generation and
+// pause the backup was taken under. Every user's recovery words count as
+// not confirmed again: words made since the backup do not work on the
+// restored server, so the app asks everyone to type theirs. It starts a new server generation and
 // adds it to the backup's history of restores with each vault's head seq,
 // so devices that synced past the backup, through this restore or earlier
 // ones, learn of it. It leaves a single file.
@@ -106,7 +108,7 @@ func signEveryoneOut(path string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM sessions`, `DELETE FROM devices`, `DELETE FROM reset_tokens`} {
+	for _, q := range []string{`DELETE FROM sessions`, `DELETE FROM devices`, `DELETE FROM reset_tokens`, `UPDATE users SET recovery_confirmed_at = NULL`} {
 		if _, err := tx.Exec(q); err != nil {
 			return err
 		}
