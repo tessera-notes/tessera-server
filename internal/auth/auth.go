@@ -858,10 +858,14 @@ func (s *Service) ReplaceRecovery(ctx context.Context, sess Session, in Recovery
 const ResetTokenTTL = 10 * time.Minute
 
 // RecoverStartResult carries what the client needs to open its keys with
-// the recovery key, and the token that lets it finish the reset.
+// the recovery key, and the token that lets it finish the reset. BoxPublic
+// and SignPublic are the account's current public keys: the client resets
+// only when the keys the words open are these.
 type RecoverStartResult struct {
 	ResetToken              string `json:"resetToken"`
 	Kdf                     KDF    `json:"kdf"`
+	BoxPublic               string `json:"boxPublic"`
+	SignPublic              string `json:"signPublic"`
 	EncPrivateRecovery      string `json:"encPrivateRecovery"`
 	EncNextKeyRecovery      string `json:"encNextKeyRecovery"`
 	EncPreviousKeysRecovery string `json:"encPreviousKeysRecovery"`
@@ -893,8 +897,8 @@ func (s *Service) RecoverStart(ctx context.Context, ip, email, recoveryAuthB64 s
 	var res RecoverStartResult
 	var current, params string
 	var disabled bool
-	if err := tx.QueryRow(`SELECT recovery_auth_hash, disabled, kdf_params, enc_private_recovery, enc_next_key_recovery, enc_previous_keys_recovery FROM users WHERE id = ?`, userID).
-		Scan(&current, &disabled, &params, &res.EncPrivateRecovery, &res.EncNextKeyRecovery, &res.EncPreviousKeysRecovery); err != nil {
+	if err := tx.QueryRow(`SELECT recovery_auth_hash, disabled, kdf_params, box_public, sign_public, enc_private_recovery, enc_next_key_recovery, enc_previous_keys_recovery FROM users WHERE id = ?`, userID).
+		Scan(&current, &disabled, &params, &res.BoxPublic, &res.SignPublic, &res.EncPrivateRecovery, &res.EncNextKeyRecovery, &res.EncPreviousKeysRecovery); err != nil {
 		return RecoverStartResult{}, err
 	}
 	if current != hash {

@@ -221,6 +221,26 @@ func TestRecoverRewrapsPreviousKeys(t *testing.T) {
 	}
 }
 
+// The start answer names the account's public keys, so that the client can
+// tell whether the keys the words open are the account's current ones
+// before it resets the password with them.
+func TestRecoverStartNamesTheCurrentPublicKeys(t *testing.T) {
+	s := newTestServer(t)
+	a := s.signupRecoverable("a@example.com", func(b map[string]any) { withNextKey(b) })
+	start := s.recoverStart(a.email, a.recoveryAuth)
+	if start.status != 200 || start.body["signPublic"] != a.signup["signPublic"] || start.body["boxPublic"] != a.signup["boxPublic"] {
+		t.Fatalf("start: %d %s", start.status, start.raw)
+	}
+	keys := keysBody(a.account, b64(32))
+	if r := s.do("POST", "/auth/keys", a.token, keys); r.status != 204 {
+		t.Fatalf("replace keys: %d %s", r.status, r.raw)
+	}
+	start = s.recoverStart(a.email, keys["recoveryAuth"].(string))
+	if start.status != 200 || start.body["signPublic"] != keys["signPublic"] || start.body["boxPublic"] != keys["boxPublic"] {
+		t.Fatalf("start after a key replacement: %d %s", start.status, start.raw)
+	}
+}
+
 func TestRecoverNoOracleAndLimits(t *testing.T) {
 	s := newTestServer(t, trustLoopback)
 	s.signup("admin@example.com")
