@@ -47,6 +47,29 @@ func TestTheServerHasItsOwnNameOnTheProxyNetwork(t *testing.T) {
 	}
 }
 
+// The backup endpoints are for the backup container, which reaches the
+// server on the recipes' own network. The proxies refuse them from outside.
+func TestTheProxiesRefuseTheBackupEndpoints(t *testing.T) {
+	caddy := read(t, "Caddyfile")
+	block := regexp.MustCompile(`(?m)^\t@backup path /api/v1/admin/backup-\*\n\trespond @backup 404\n`)
+	if !block.MatchString(caddy) {
+		t.Error("the Caddyfile does not refuse /api/v1/admin/backup-*")
+	}
+	guide := read(t, "../docs/self-hosting.md")
+	for _, want := range []string{
+		"\t@backup path /api/v1/admin/backup-*\n\trespond @backup 404\n\treverse_proxy 127.0.0.1:8484\n",
+		"    location ^~ /api/v1/admin/backup- {\n        return 404;\n    }\n",
+	} {
+		if !strings.Contains(guide, want) {
+			t.Errorf("the existing-proxy recipe lacks %q", want)
+		}
+	}
+	// The container asks the server itself, past any proxy.
+	if !strings.Contains(read(t, "backup/run.sh"), "SERVER=${TESSERA_BACKUP_SERVER:-http://tessera-server:8484}") {
+		t.Error("the backup container does not reach the server directly")
+	}
+}
+
 func TestTailscaleKeyComesFromAFile(t *testing.T) {
 	s := read(t, "compose.tailscale.yml")
 	if regexp.MustCompile(`\$\{TS_AUTHKEY[:}]`).MatchString(s) {

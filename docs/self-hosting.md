@@ -117,12 +117,14 @@ The server's address in the app is `https://tessera.<your-tailnet>.ts.net` (the 
    docker compose up -d --build
    curl http://127.0.0.1:8484/api/v1/health
    ```
-3. Add a site to your proxy that serves HTTPS and passes everything to `127.0.0.1:8484`, including WebSockets.
+3. Add a site to your proxy that serves HTTPS and passes everything to `127.0.0.1:8484`, including WebSockets, except the paths that start with `/api/v1/admin/backup-`. Only the [backup container](#automatic-backups) uses those, and it reaches the server on its own Docker network, never through the proxy. The backup token protects them anyway; refusing them at the proxy keeps strangers from even trying to guess it.
 
 **Caddy:**
 
 ```
 sync.example.com {
+	@backup path /api/v1/admin/backup-*
+	respond @backup 404
 	reverse_proxy 127.0.0.1:8484
 }
 ```
@@ -143,6 +145,11 @@ server {
 
     # The server enforces its own size limits.
     client_max_body_size 0;
+
+    # Only the backup container uses these, and it never comes through here.
+    location ^~ /api/v1/admin/backup- {
+        return 404;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:8484;
@@ -191,7 +198,7 @@ and use both files, in `.env`:
 COMPOSE_FILE=compose.proxy.yml:compose.local.yml
 ```
 
-Run `docker compose up -d`, and point the proxy at `tessera-server:8484`, for Caddy `reverse_proxy tessera-server:8484`. The name `tessera-server` is the server's own on that network, so it never reaches another project's container. `TESSERA_TRUSTED_PROXIES` here replaces the recipe's own list, so name the whole range, or only the proxy's address (`/32`) if it is fixed. Every container on that network can then report client addresses, so keep only proxies there. If the network has IPv6, add its IPv6 range to the list too (comma separated); if your proxy gets IPv6 visitors but its network has no IPv6, they all look like one address (see recipe (a)).
+Run `docker compose up -d`, and point the proxy at `tessera-server:8484`, for Caddy `reverse_proxy tessera-server:8484`, still refusing the backup paths as above. The name `tessera-server` is the server's own on that network, so it never reaches another project's container. `TESSERA_TRUSTED_PROXIES` here replaces the recipe's own list, so name the whole range, or only the proxy's address (`/32`) if it is fixed. Every container on that network can then report client addresses, so keep only proxies there. If the network has IPv6, add its IPv6 range to the list too (comma separated); if your proxy gets IPv6 visitors but its network has no IPv6, they all look like one address (see recipe (a)).
 
 The server limits failed logins per client address. It only believes the address your proxy reports if the proxy is listed in `TESSERA_TRUSTED_PROXIES`. The recipes set this for you. If it is wrong, everyone shares one limit.
 
