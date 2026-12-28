@@ -1,0 +1,62 @@
+# Nightly encrypted backups to another machine, on top of any recipe. In .env:
+#   COMPOSE_FILE=compose.caddy.yml:compose.backup.yml
+# See "Automatic backups" in docs/self-hosting.md. Needs Docker Compose 2.40
+# or newer.
+
+services:
+  server:
+    environment:
+      # Lets the backup container ask for a database copy and report back.
+      TESSERA_BACKUP_TOKEN: ${TESSERA_BACKUP_TOKEN:?set TESSERA_BACKUP_TOKEN in deploy/.env}
+
+  backup:
+    build:
+      context: ./backup
+      additional_contexts:
+        server: service:server
+    restart: unless-stopped
+    init: true
+    # restic recognises the locks of a killed run by this name.
+    hostname: tessera-backup
+    depends_on:
+      - server
+    environment:
+      TZ: ${TZ:-UTC}
+      TESSERA_BACKUP_TOKEN: ${TESSERA_BACKUP_TOKEN:?set TESSERA_BACKUP_TOKEN in deploy/.env}
+      TESSERA_BACKUP_REPO: ${TESSERA_BACKUP_REPO:?set TESSERA_BACKUP_REPO in deploy/.env}
+      TESSERA_BACKUP_TIME: ${TESSERA_BACKUP_TIME:-03:30}
+      # Where the files below appear inside the container.
+      TESSERA_BACKUP_PASSWORD_FILE: /secrets/password
+      TESSERA_BACKUP_SSH_KEY_FILE: /secrets/ssh_key
+      TESSERA_BACKUP_KNOWN_HOSTS_FILE: /secrets/known_hosts
+    volumes:
+      # The server's data, which this container can only read.
+      - data:/data:ro
+      - backup_state:/state
+      # The .env settings name these files on this machine. A missing one is
+      # an error, not a new empty folder.
+      - type: bind
+        source: ${TESSERA_BACKUP_PASSWORD_FILE:-./backup-secrets/password}
+        target: /secrets/password
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TESSERA_BACKUP_SSH_KEY_FILE:-./backup-secrets/ssh_key}
+        target: /secrets/ssh_key
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TESSERA_BACKUP_KNOWN_HOSTS_FILE:-./backup-secrets/known_hosts}
+        target: /secrets/known_hosts
+        read_only: true
+        bind:
+          create_host_path: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  backup_state:

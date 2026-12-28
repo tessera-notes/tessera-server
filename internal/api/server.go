@@ -80,9 +80,12 @@ func (s *Server) gauges() (metrics.Gauges, error) {
 
 func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
 	s := &Server{cfg: cfg, store: st, mux: http.NewServeMux(), blobs: b, log: slog.Default(), wsAuthTimeout: 10 * time.Second, life: context.Background()}
-	s.admin = admin.New(st, admin.Env{SignupMode: cfg.SignupMode, DefaultQuotaMB: cfg.DefaultQuotaMB})
+	s.admin = admin.New(st, admin.EnvOf(cfg))
 	s.auth = auth.New(st, s.admin.SignupMode)
-	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20, s.admin.DefaultQuotaMB, cfg.Retention())
+	s.vaults = vaults.New(st, b, cfg.MaxFileMB<<20, s.admin.DefaultQuotaMB, func() (time.Duration, error) {
+		keep, err := s.admin.Periods()
+		return keep.Deleted, err
+	})
 	s.hub = ws.NewHub()
 	s.routeAuth()
 	s.routeVaults()
@@ -91,8 +94,16 @@ func newServer(cfg config.Config, st *store.Store, b blobs.Store) *Server {
 	s.routeInvites()
 	s.routeHistory()
 	s.routeAdmin()
+	s.routeBackup()
+	// The generation lets the app's log-in page tell that the server was
+	// restored from a backup since it last synced (no session needed).
 	s.mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version, "maxFileMB": cfg.MaxFileMB})
+		gen, err := st.Setting(store.KeyGeneration)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "internal")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "version": version.Version, "maxFileMB": cfg.MaxFileMB, "generation": gen})
 	})
 	return s
 }
@@ -111,9 +122,14 @@ func writeError(w http.ResponseWriter, status int, code string) {
 
 // cors lets the app's renderer and WebView (other origins) call the API.
 // Requests authenticate with bearer tokens, never cookies, so any origin is
-// safe to allow.
+// safe to allow. The backup endpoints are for the backup container, not for
+// browsers, so they get no CORS answer.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == pathBackupCopy || r.URL.Path == pathBackupStatus {
+			next.ServeHTTP(w, r)
+			return
+		}
 		h := w.Header()
 		h.Set("Access-Control-Allow-Origin", "*")
 		if r.Method == http.MethodOptions {

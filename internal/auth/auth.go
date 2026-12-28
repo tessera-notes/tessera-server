@@ -39,6 +39,9 @@ var (
 	// ErrAccountDisabled: an admin disabled the account. Only said to
 	// someone who proved they know the password.
 	ErrAccountDisabled = errors.New("account_disabled")
+	// ErrRecoveryChanged: the recovery words being confirmed are not the
+	// account's current ones.
+	ErrRecoveryChanged = errors.New("recovery_changed")
 )
 
 // KDF describes the client's password derivation parameters.
@@ -80,6 +83,8 @@ type SignupInput struct {
 	SignupCode string `json:"signupCode"`
 	InviteID   string `json:"inviteId"`
 	Device     Device `json:"device"`
+	// RecoveryConfirmed: the user says the recovery words are saved.
+	RecoveryConfirmed bool `json:"recoveryConfirmed"`
 }
 
 // Session is an authenticated device session.
@@ -100,6 +105,8 @@ type User struct {
 	SignPublic string `json:"signPublic"`
 	// NextSignHash is the hash of the committed next sign key, "" when none.
 	NextSignHash string `json:"nextSignHash"`
+	// RecoveryConfirmed: the user said the current recovery words are saved.
+	RecoveryConfirmed bool `json:"recoveryConfirmed"`
 }
 
 // Service implements the account operations.
@@ -107,8 +114,8 @@ type Service struct {
 	st         *store.Store
 	signupMode func() string
 	limiter    *limiter
-	// afterVerify, when set by a test, runs between Login's password check
-	// and its transaction.
+	// afterVerify, when set by a test, runs between a password check and
+	// the transaction that depends on it.
 	afterVerify func()
 }
 
@@ -250,8 +257,8 @@ func (s *Service) Signup(ctx context.Context, ip string, in SignupInput) (_ Sess
 	if taken > 0 {
 		return Session{}, false, ErrEmailTaken
 	}
-	if _, err := tx.Exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, next_sign_hash, enc_next_key, enc_next_key_recovery, is_admin, created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		userID, in.Email, in.KdfSalt, string(kdf), authHash, in.BoxPublic, in.SignPublic, in.EncPrivateMaster, in.EncPrivateRecovery, recoveryHash, in.NextSignHash, in.EncNextKey, in.EncNextKeyRecovery, first, now); err != nil {
+	if _, err := tx.Exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, next_sign_hash, enc_next_key, enc_next_key_recovery, is_admin, created, recovery_confirmed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		userID, in.Email, in.KdfSalt, string(kdf), authHash, in.BoxPublic, in.SignPublic, in.EncPrivateMaster, in.EncPrivateRecovery, recoveryHash, in.NextSignHash, in.EncNextKey, in.EncNextKeyRecovery, first, now, confirmedAt(in.RecoveryConfirmed)); err != nil {
 		return Session{}, false, err
 	}
 	if first {
@@ -471,6 +478,9 @@ func (s *Service) checkPassword(sess Session, authKeyB64 string) (string, error)
 	if err := s.verify(sess.IP, email, authKey, hash); err != nil {
 		return "", err
 	}
+	if s.afterVerify != nil {
+		s.afterVerify()
+	}
 	return hash, nil
 }
 
@@ -641,6 +651,8 @@ type KeysInput struct {
 	// Keyring is the user's keyring re-encrypted for the new keys, stored
 	// with them. Required when the user has a keyring.
 	Keyring *KeyringInput `json:"keyring,omitempty"`
+	// RecoveryConfirmed: the user says the new recovery words are saved.
+	RecoveryConfirmed bool `json:"recoveryConfirmed"`
 }
 
 // KeyringInput is a keyring version to store; the server never parses it.
@@ -717,9 +729,9 @@ func (s *Service) ReplaceKeys(ctx context.Context, sess Session, in KeysInput) e
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE users SET kdf_salt = ?, auth_hash = ?, box_public = ?, sign_public = ?, enc_private_master = ?, enc_private_recovery = ?, recovery_auth_hash = ?,
-		next_sign_hash = ?, enc_next_key = ?, enc_next_key_recovery = ?, enc_previous_keys = ?, enc_previous_keys_recovery = ? WHERE id = ?`,
+		next_sign_hash = ?, enc_next_key = ?, enc_next_key_recovery = ?, enc_previous_keys = ?, enc_previous_keys_recovery = ?, recovery_confirmed_at = ? WHERE id = ?`,
 		in.NewKdfSalt, newHash, in.BoxPublic, in.SignPublic, in.EncPrivateMaster, in.EncPrivateRecovery, recoveryHash,
-		in.NextSignHash, in.EncNextKey, in.EncNextKeyRecovery, in.EncPreviousKeys, in.EncPreviousKeysRecovery, sess.UserID); err != nil {
+		in.NextSignHash, in.EncNextKey, in.EncNextKeyRecovery, in.EncPreviousKeys, in.EncPreviousKeysRecovery, confirmedAt(in.RecoveryConfirmed), sess.UserID); err != nil {
 		return err
 	}
 	var stored int64
@@ -750,14 +762,110 @@ func (s *Service) ReplaceKeys(ctx context.Context, sess Session, in KeysInput) e
 	return tx.Commit()
 }
 
+// confirmedAt is the stored recovery_confirmed_at: now, or NULL.
+func confirmedAt(confirmed bool) any {
+	if !confirmed {
+		return nil
+	}
+	return store.Now()
+}
+
+// ConfirmRecovery records that the caller saved the recovery words that
+// recoveryAuth comes from. ErrRecoveryChanged when they are not the current
+// ones, as after new words were made on another device. Mismatches count
+// under the login rate limits, so a session cannot keep Argon2id busy.
+func (s *Service) ConfirmRecovery(ctx context.Context, sess Session, recoveryAuthB64 string) error {
+	if !decodeLen(recoveryAuthB64, 32) {
+		return ValidationError{"recoveryAuth"}
+	}
+	recovery, _ := base64.RawURLEncoding.DecodeString(recoveryAuthB64)
+	var email, hash string
+	if err := s.st.DB.QueryRowContext(ctx, `SELECT email, recovery_auth_hash FROM users WHERE id = ?`, sess.UserID).Scan(&email, &hash); err != nil {
+		return err
+	}
+	if err := s.verify(sess.IP, email, recovery, hash); errors.Is(err, ErrBadCredentials) {
+		return ErrRecoveryChanged
+	} else if err != nil {
+		return err
+	}
+	if s.afterVerify != nil {
+		s.afterVerify()
+	}
+	// The words may have been replaced during the slow check.
+	res, err := s.st.DB.ExecContext(ctx, `UPDATE users SET recovery_confirmed_at = ? WHERE id = ? AND recovery_auth_hash = ?`, store.Now(), sess.UserID, hash)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err == nil && n == 0 {
+		err = ErrRecoveryChanged
+	}
+	return err
+}
+
+// RecoveryInput replaces the recovery words. The next key and previous keys
+// each need a recovery copy exactly when the account has one.
+type RecoveryInput struct {
+	AuthKey                 string `json:"authKey"`
+	EncPrivateRecovery      string `json:"encPrivateRecovery"`
+	RecoveryAuth            string `json:"recoveryAuth"`
+	EncNextKeyRecovery      string `json:"encNextKeyRecovery"`
+	EncPreviousKeysRecovery string `json:"encPreviousKeysRecovery"`
+}
+
+// ReplaceRecovery replaces every recovery copy and the recovery proof, so
+// the old words stop working, and marks the new words as not yet saved.
+func (s *Service) ReplaceRecovery(ctx context.Context, sess Session, in RecoveryInput) error {
+	switch {
+	case !decodeLen(in.EncPrivateRecovery, 0):
+		return ValidationError{"encPrivateRecovery"}
+	case !decodeLen(in.RecoveryAuth, 32):
+		return ValidationError{"recoveryAuth"}
+	}
+	hash, err := s.checkPassword(sess, in.AuthKey)
+	if err != nil {
+		return err
+	}
+	recovery, _ := base64.RawURLEncoding.DecodeString(in.RecoveryAuth)
+	recoveryHash := secret.Hash(recovery)
+	tx, err := s.beginAsUser(ctx, sess, hash)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var nextKey, previousKeys string
+	if err := tx.QueryRow(`SELECT enc_next_key, enc_previous_keys FROM users WHERE id = ?`, sess.UserID).Scan(&nextKey, &previousKeys); err != nil {
+		return err
+	}
+	if !rewrapped(nextKey, in.EncNextKeyRecovery) {
+		return ValidationError{"encNextKeyRecovery"}
+	}
+	if !rewrapped(previousKeys, in.EncPreviousKeysRecovery) {
+		return ValidationError{"encPreviousKeysRecovery"}
+	}
+	if _, err := tx.Exec(`UPDATE users SET enc_private_recovery = ?, recovery_auth_hash = ?, enc_next_key_recovery = ?, enc_previous_keys_recovery = ?, recovery_confirmed_at = NULL WHERE id = ?`,
+		in.EncPrivateRecovery, recoveryHash, in.EncNextKeyRecovery, in.EncPreviousKeysRecovery, sess.UserID); err != nil {
+		return err
+	}
+	// A reset started with the old words would still finish.
+	if _, err := tx.Exec(`DELETE FROM reset_tokens WHERE user_id = ?`, sess.UserID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ResetTokenTTL is how long a password reset token stays valid.
 const ResetTokenTTL = 10 * time.Minute
 
 // RecoverStartResult carries what the client needs to open its keys with
-// the recovery key, and the token that lets it finish the reset.
+// the recovery key, and the token that lets it finish the reset. BoxPublic
+// and SignPublic are the account's current public keys: the client resets
+// only when the keys the words open are these.
 type RecoverStartResult struct {
 	ResetToken              string `json:"resetToken"`
 	Kdf                     KDF    `json:"kdf"`
+	BoxPublic               string `json:"boxPublic"`
+	SignPublic              string `json:"signPublic"`
 	EncPrivateRecovery      string `json:"encPrivateRecovery"`
 	EncNextKeyRecovery      string `json:"encNextKeyRecovery"`
 	EncPreviousKeysRecovery string `json:"encPreviousKeysRecovery"`
@@ -789,8 +897,8 @@ func (s *Service) RecoverStart(ctx context.Context, ip, email, recoveryAuthB64 s
 	var res RecoverStartResult
 	var current, params string
 	var disabled bool
-	if err := tx.QueryRow(`SELECT recovery_auth_hash, disabled, kdf_params, enc_private_recovery, enc_next_key_recovery, enc_previous_keys_recovery FROM users WHERE id = ?`, userID).
-		Scan(&current, &disabled, &params, &res.EncPrivateRecovery, &res.EncNextKeyRecovery, &res.EncPreviousKeysRecovery); err != nil {
+	if err := tx.QueryRow(`SELECT recovery_auth_hash, disabled, kdf_params, box_public, sign_public, enc_private_recovery, enc_next_key_recovery, enc_previous_keys_recovery FROM users WHERE id = ?`, userID).
+		Scan(&current, &disabled, &params, &res.BoxPublic, &res.SignPublic, &res.EncPrivateRecovery, &res.EncNextKeyRecovery, &res.EncPreviousKeysRecovery); err != nil {
 		return RecoverStartResult{}, err
 	}
 	if current != hash {
@@ -934,7 +1042,7 @@ func (s *Service) RecoverFinish(ctx context.Context, in RecoverFinishInput) (str
 // Me returns the caller's account.
 func (s *Service) Me(sess Session) (User, error) {
 	u := User{UserID: sess.UserID}
-	err := s.st.DB.QueryRow(`SELECT email, is_admin, box_public, sign_public, next_sign_hash FROM users WHERE id = ?`, sess.UserID).Scan(&u.Email, &u.IsAdmin, &u.BoxPublic, &u.SignPublic, &u.NextSignHash)
+	err := s.st.DB.QueryRow(`SELECT email, is_admin, box_public, sign_public, next_sign_hash, recovery_confirmed_at IS NOT NULL FROM users WHERE id = ?`, sess.UserID).Scan(&u.Email, &u.IsAdmin, &u.BoxPublic, &u.SignPublic, &u.NextSignHash, &u.RecoveryConfirmed)
 	return u, err
 }
 

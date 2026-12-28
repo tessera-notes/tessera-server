@@ -162,6 +162,30 @@ func (s *Server) routeAuth() {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
+	s.mux.HandleFunc("POST /api/v1/auth/recovery/confirm", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			RecoveryAuth string `json:"recoveryAuth"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		if err := s.auth.ConfirmRecovery(r.Context(), session(r), in.RecoveryAuth); err != nil {
+			s.fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	s.mux.HandleFunc("POST /api/v1/auth/recovery/replace", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
+		var in auth.RecoveryInput
+		if !readJSON(w, r, &in) {
+			return
+		}
+		if err := s.auth.ReplaceRecovery(r.Context(), session(r), in); err != nil {
+			s.fail(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
 	s.mux.HandleFunc("GET /api/v1/me", s.RequireSession(func(w http.ResponseWriter, r *http.Request) {
 		u, err := s.auth.Me(session(r))
 		if err != nil {

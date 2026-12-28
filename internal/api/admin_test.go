@@ -10,6 +10,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 
+	"github.com/tessera-notes/tessera-server/internal/admin"
 	"github.com/tessera-notes/tessera-server/internal/config"
 )
 
@@ -67,8 +68,13 @@ func TestAdminEndpointsNeedAdmin(t *testing.T) {
 	routes := []struct{ method, path string }{
 		{"GET", "/admin/users"},
 		{"PATCH", "/admin/users/" + a.userID},
+		{"GET", "/admin/users/" + b.userID + "/delete-preview"},
+		// As a, its own account (refused as self); as b, a's without the
+		// confirmation (refused as such).
+		{"DELETE", "/admin/users/" + a.userID},
 		{"GET", "/admin/settings"},
 		{"PATCH", "/admin/settings"},
+		{"GET", "/admin/housekeeping/preview"},
 		{"POST", "/admin/signup-codes"},
 		{"GET", "/admin/signup-codes"},
 		{"DELETE", "/admin/signup-codes/" + b64(16)},
@@ -241,6 +247,101 @@ func TestSettingsPrecedence(t *testing.T) {
 	got = get()
 	want(got, "signupMode", "invite", "env")
 	want(got, "defaultQuotaMB", 0.0, "admin")
+}
+
+func TestRetentionSettingsRules(t *testing.T) {
+	s := newTestServer(t, func(c *config.Config) { c.RetentionDays = 20 })
+	a := s.signup("admin@example.com")
+	want := func(versions float64, vSource string, deleted float64, dSource string) {
+		t.Helper()
+		r := s.do("GET", "/admin/settings", a.token, nil)
+		v, _ := r.body["retentionDays"].(map[string]any)
+		d, _ := r.body["deletedRetentionDays"].(map[string]any)
+		if v["value"] != versions || v["source"] != vSource || d["value"] != deleted || d["source"] != dSource {
+			t.Fatalf("settings: %s", r.raw)
+		}
+	}
+	patch := func(body map[string]any, status int) {
+		t.Helper()
+		if r := s.do("PATCH", "/admin/settings", a.token, body); r.status != status {
+			t.Fatalf("%v: %d %s", body, r.status, r.raw)
+		}
+	}
+	want(20, "env", 90, "env")
+	for _, bad := range []map[string]any{
+		{"retentionDays": 0}, {"retentionDays": 36501}, {"retentionDays": "5"}, {"deletedRetentionDays": 36501},
+		{"deletedRetentionDays": 19},
+		{"retentionDays": 50, "deletedRetentionDays": 49},
+		// A refused change keeps none of the others.
+		{"signupMode": "closed", "deletedRetentionDays": 19},
+	} {
+		patch(bad, 400)
+	}
+	want(20, "env", 90, "env")
+	if r := s.do("GET", "/admin/settings", a.token, nil); r.body["signupMode"].(map[string]any)["source"] != "env" {
+		t.Fatalf("a refused change was kept: %s", r.raw)
+	}
+	patch(map[string]any{"retentionDays": 100, "deletedRetentionDays": 100}, 200)
+	want(100, "admin", 100, "admin")
+	// Handed back to the environment, the deleted period still never falls
+	// below that of versions; nor does raising the latter alone.
+	patch(map[string]any{"deletedRetentionDays": nil}, 200)
+	want(100, "admin", 100, "env")
+	patch(map[string]any{"retentionDays": 91}, 200)
+	want(91, "admin", 91, "env")
+	patch(map[string]any{"retentionDays": nil, "deletedRetentionDays": nil}, 200)
+	want(20, "env", 90, "env")
+	patch(map[string]any{"deletedRetentionDays": 20}, 200)
+	want(20, "env", 20, "admin")
+}
+
+// An environment raised past a stored value never leaves deleted files kept
+// for less than replaced versions, and the preview counts what the next run
+// would remove once a change is made.
+func TestStoredRetentionBelowTheEnvironment(t *testing.T) {
+	s := newTestServer(t, func(c *config.Config) { c.RetentionDays, c.DeletedRetentionDays = 60, 90 })
+	a := s.signup("admin@example.com")
+	v := s.createVault(a)
+	file := b64(16)
+	s.commit(a, v, change(file, 0, s.blob(a, v)))
+	del := change(file, 1, nil)
+	del["deleted"] = true
+	s.commit(a, v, del)
+	s.age(v, 45)
+	if err := s.store.SetSetting(admin.KeyDeletedRetentionDays, "40"); err != nil {
+		t.Fatal(err)
+	}
+	deletedDays := func(method string, body any, days float64) {
+		t.Helper()
+		r := s.do(method, "/admin/settings", a.token, body)
+		d, _ := r.body["deletedRetentionDays"].(map[string]any)
+		if r.status != 200 || d["value"] != days || d["source"] != "admin" {
+			t.Fatalf("%s %v: %d %s", method, body, r.status, r.raw)
+		}
+	}
+	preview := func(query string, deletedFiles float64) {
+		t.Helper()
+		r := s.do("GET", "/admin/housekeeping/preview"+query, a.token, nil)
+		if r.status != 200 || r.body["deletedFiles"] != deletedFiles {
+			t.Fatalf("preview %q: %d %s", query, r.status, r.raw)
+		}
+	}
+	deletedDays("GET", nil, 60)
+	deletedDays("PATCH", map[string]any{"signupMode": "closed"}, 60)
+	preview("", 0)
+	// Lowering the version period lets the stored 40 apply again, and the
+	// preview says so beforehand.
+	preview("?retentionDays=50", 0)
+	deletedDays("PATCH", map[string]any{"retentionDays": 50}, 50)
+	preview("", 0)
+	preview("?retentionDays=30", 1)
+	if r := s.do("GET", "/admin/housekeeping/preview?retentionDays=50&deletedRetentionDays=40", a.token, nil); r.status != 400 {
+		t.Fatalf("explicit value below the versions': %d %s", r.status, r.raw)
+	}
+	deletedDays("PATCH", map[string]any{"retentionDays": 30}, 40)
+	if r := s.do("POST", "/admin/housekeeping", a.token, nil); r.status != 200 || r.body["tombstones"] != 1.0 {
+		t.Fatalf("run: %d %s", r.status, r.raw)
+	}
 }
 
 func TestSignupCodeLifecycle(t *testing.T) {

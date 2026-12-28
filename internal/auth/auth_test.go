@@ -44,6 +44,76 @@ func TestLoginRefusedWhenPasswordChangesDuringVerification(t *testing.T) {
 	}
 }
 
+// New recovery words must not be stored when the password they were
+// authorised with is replaced, by a reset or a key replacement, before the
+// write.
+func TestReplaceRecoveryRefusedWhenPasswordChangesDuringVerification(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "tessera.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := st.DB.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := make([]byte, 32)
+	exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, created) VALUES ('u', 'a@example.com', '', '{}', ?, '', '', '', 'old copy', 'old hash', 0)`, secret.Hash(key))
+	s := New(st, func() string { return "open" })
+	replaced := secret.Hash([]byte("another password"))
+	s.afterVerify = func() { exec(`UPDATE users SET auth_hash = ?`, replaced) }
+
+	in := signupInput("a@example.com")
+	err = s.ReplaceRecovery(context.Background(), Session{UserID: "u", IP: "192.0.2.1"}, RecoveryInput{
+		AuthKey: base64.RawURLEncoding.EncodeToString(key), EncPrivateRecovery: in.EncPrivateRecovery, RecoveryAuth: in.RecoveryAuth,
+	})
+	if !errors.Is(err, ErrBadCredentials) {
+		t.Fatalf("replace with the replaced password: %v", err)
+	}
+	var enc, hash string
+	if err := st.DB.QueryRow(`SELECT enc_private_recovery, recovery_auth_hash FROM users`).Scan(&enc, &hash); err != nil {
+		t.Fatal(err)
+	}
+	if enc != "old copy" || hash != "old hash" {
+		t.Fatalf("stored %q %q", enc, hash)
+	}
+}
+
+// Words replaced while a confirmation of the old ones is being checked must
+// not be marked as saved.
+func TestConfirmRecoveryRefusedWhenWordsChangeDuringVerification(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "tessera.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := st.DB.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	words := make([]byte, 32)
+	exec(`INSERT INTO users (id, email, kdf_salt, kdf_params, auth_hash, box_public, sign_public, enc_private_master, enc_private_recovery, recovery_auth_hash, created) VALUES ('u', 'a@example.com', '', '{}', '', '', '', '', '', ?, 0)`, secret.Hash(words))
+	s := New(st, func() string { return "open" })
+	replaced := secret.Hash([]byte("new words"))
+	s.afterVerify = func() { exec(`UPDATE users SET recovery_auth_hash = ?`, replaced) }
+
+	err = s.ConfirmRecovery(context.Background(), Session{UserID: "u"}, base64.RawURLEncoding.EncodeToString(words))
+	if !errors.Is(err, ErrRecoveryChanged) {
+		t.Fatalf("confirm replaced words: %v", err)
+	}
+	var confirmed bool
+	if err := st.DB.QueryRow(`SELECT recovery_confirmed_at IS NOT NULL FROM users`).Scan(&confirmed); err != nil {
+		t.Fatal(err)
+	}
+	if confirmed {
+		t.Fatal("marked as saved")
+	}
+}
+
 func signupInput(email string) SignupInput {
 	b := func(n int) string { return base64.RawURLEncoding.EncodeToString(make([]byte, n)) }
 	return SignupInput{

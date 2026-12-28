@@ -139,7 +139,7 @@ func (s *Server) fail(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, err.Error())
 	case errors.Is(err, admin.ErrLastAdmin), errors.Is(err, admin.ErrSelf):
 		writeError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, auth.ErrEmailTaken), errors.Is(err, errExists), errors.Is(err, errStale), errors.Is(err, errAlreadyMember), errors.Is(err, errUsed), errors.Is(err, auth.ErrAlreadySet), errors.Is(err, auth.ErrStale):
+	case errors.Is(err, auth.ErrEmailTaken), errors.Is(err, errExists), errors.Is(err, errStale), errors.Is(err, errAlreadyMember), errors.Is(err, errUsed), errors.Is(err, auth.ErrAlreadySet), errors.Is(err, auth.ErrStale), errors.Is(err, auth.ErrRecoveryChanged):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, errExpired):
 		writeError(w, http.StatusGone, err.Error())

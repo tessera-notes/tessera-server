@@ -50,18 +50,18 @@ type Service struct {
 	maxBlob int64
 	// defaultQuotaMB is the quota of owners without their own.
 	defaultQuotaMB func() (int64, error)
-	// retention is how long replaced versions are kept; the deleted-files
-	// list shows only tombstones younger than it.
-	retention time.Duration
+	// deletedRetention gives how long deleted files are kept; the
+	// deleted-files list shows only tombstones younger than it.
+	deletedRetention func() (time.Duration, error)
 	// betweenKeyReads, when set by a test, runs in the middle of Keys.
 	betweenKeyReads func()
 }
 
 // New creates the service; maxBlob is the per-file limit in bytes,
 // defaultQuotaMB gives the default storage quota, 0 meaning unlimited, and
-// retention is how long housekeeping keeps replaced versions.
-func New(st *store.Store, b blobs.Store, maxBlob int64, defaultQuotaMB func() (int64, error), retention time.Duration) *Service {
-	return &Service{st: st, blobs: b, maxBlob: maxBlob, defaultQuotaMB: defaultQuotaMB, retention: retention}
+// deletedRetention how long housekeeping keeps deleted files.
+func New(st *store.Store, b blobs.Store, maxBlob int64, defaultQuotaMB func() (int64, error), deletedRetention func() (time.Duration, error)) *Service {
+	return &Service{st: st, blobs: b, maxBlob: maxBlob, defaultQuotaMB: defaultQuotaMB, deletedRetention: deletedRetention}
 }
 
 func isB64(s string, n int) bool {

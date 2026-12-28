@@ -275,9 +275,7 @@ func TestChangesCarryTheGeneration(t *testing.T) {
 	if _, ok := r.body["restoredHead"]; ok {
 		t.Fatalf("restoredHead without a restore: %s", r.raw)
 	}
-	if _, err := s.store.DB.Exec(`INSERT INTO restored_heads (vault_id, head_seq) VALUES (?, 1)`, v); err != nil {
-		t.Fatal(err)
-	}
+	s.recordRestore(gen, map[string]int64{v: 1})
 	r = s.do("GET", "/vaults/"+v+"/changes?since=0", a.token, nil)
 	if r.body["restoredHead"] != float64(1) || r.body["generation"] != gen {
 		t.Fatalf("after a restore: %s", r.raw)
@@ -287,5 +285,125 @@ func TestChangesCarryTheGeneration(t *testing.T) {
 	r = s.do("GET", "/vaults/"+other+"/changes?since=0", a.token, nil)
 	if _, ok := r.body["restoredHead"]; ok || r.body["generation"] != gen {
 		t.Fatalf("a vault without a record: %s", r.raw)
+	}
+}
+
+// recordRestore adds a restore to the server's history as the restore
+// command does, with the given heads, and makes gen the generation.
+func (s *testServer) recordRestore(gen string, heads map[string]int64) {
+	s.t.Helper()
+	var seq int64
+	if err := s.store.DB.QueryRow(`INSERT INTO restores (generation, at) VALUES (?, 1) RETURNING seq`, gen).Scan(&seq); err != nil {
+		s.t.Fatal(err)
+	}
+	for v, h := range heads {
+		if _, err := s.store.DB.Exec(`INSERT INTO restore_heads (restore_seq, vault_id, head_seq) VALUES (?,?,?)`, seq, v, h); err != nil {
+			s.t.Fatal(err)
+		}
+	}
+	if err := s.store.SetSetting("server_generation", gen); err != nil {
+		s.t.Fatal(err)
+	}
+}
+
+// restoresOf returns the restores of a changes answer as generation and
+// head ("-" for none), in order.
+func restoresOf(t *testing.T, r resp) []string {
+	t.Helper()
+	list, ok := r.body["restores"].([]any)
+	if !ok {
+		t.Fatalf("no restores list: %s", r.raw)
+	}
+	out := []string{}
+	for _, x := range list {
+		m := x.(map[string]any)
+		head := "-"
+		if h, ok := m["restoredHead"]; ok {
+			head = fmt.Sprint(h)
+		}
+		out = append(out, fmt.Sprint(m["generation"], ":", head))
+	}
+	return out
+}
+
+func TestChangesReportRestoreChain(t *testing.T) {
+	s, a, v := setupVault(t)
+	f := b64(16)
+	s.commit(a, v, change(f, 0, nil))
+	s.commit(a, v, change(f, 1, nil))
+	s.commit(a, v, change(f, 2, nil))
+	first, _ := s.store.Setting("server_generation")
+	// Two restores in a row: the vault was at 3, then at 2. A vault made
+	// between them has a head at the second only.
+	s.recordRestore("gen-one", map[string]int64{v: 3})
+	later := s.createVault(a)
+	s.recordRestore("gen-two", map[string]int64{v: 2, later: 0})
+
+	changes := func(vault, query string) resp {
+		t.Helper()
+		r := s.do("GET", "/vaults/"+vault+"/changes?since=0"+query, a.token, nil)
+		if r.status != 200 {
+			t.Fatalf("changes: %d %s", r.status, r.raw)
+		}
+		return r
+	}
+	same := func(got []string, want ...string) bool {
+		return fmt.Sprint(got) == fmt.Sprint(want)
+	}
+	// The generation a device knew before both lists both, in order.
+	r := changes(v, "&since_generation="+first)
+	if got := restoresOf(t, r); !same(got, "gen-one:3", "gen-two:2") {
+		t.Fatalf("since the first generation: %v", got)
+	}
+	// The 3a fields describe the latest restore.
+	if r.body["generation"] != "gen-two" || r.body["restoredHead"] != float64(2) {
+		t.Fatalf("3a fields: %s", r.raw)
+	}
+	if got := restoresOf(t, changes(v, "&since_generation=gen-one")); !same(got, "gen-two:2") {
+		t.Fatalf("since the first restore: %v", got)
+	}
+	if got := restoresOf(t, changes(v, "&since_generation=gen-two")); !same(got) {
+		t.Fatalf("since the latest restore: %v", got)
+	}
+	// A generation older than the history, or none, gets every restore.
+	for _, q := range []string{"&since_generation=" + b64(16), ""} {
+		if got := restoresOf(t, changes(v, q)); !same(got, "gen-one:3", "gen-two:2") {
+			t.Fatalf("%q: %v", q, got)
+		}
+	}
+	// The vault made between the restores had no head at the first.
+	if got := restoresOf(t, changes(later, "&since_generation="+first)); !same(got, "gen-one:-", "gen-two:0") {
+		t.Fatalf("later vault: %v", got)
+	}
+}
+
+func TestCommitTimesNeverGoBack(t *testing.T) {
+	s, a, v := setupVault(t)
+	f, g := b64(16), b64(16)
+	s.commit(a, v, change(f, 0, nil))
+	// The clock was an hour ahead when the first change was written, and
+	// has since been put right.
+	ahead := time.Now().Add(time.Hour).UnixMilli()
+	if _, err := s.store.DB.Exec(`UPDATE changes SET time = ? WHERE vault_id = ?`, ahead, v); err != nil {
+		t.Fatal(err)
+	}
+	s.commit(a, v, change(f, 1, nil), change(g, 0, nil))
+	r := s.do("GET", "/vaults/"+v+"/changes?since=0", a.token, nil)
+	list := r.body["changes"].([]any)
+	if len(list) != 3 {
+		t.Fatalf("changes: %s", r.raw)
+	}
+	for i, x := range list {
+		if tm := int64(x.(map[string]any)["time"].(float64)); tm < ahead {
+			t.Fatalf("change %d went back in time: %d < %d", i, tm, ahead)
+		}
+	}
+	// Another vault keeps its own times.
+	other := s.createVault(a)
+	before := time.Now().UnixMilli()
+	s.commit(a, other, change(b64(16), 0, nil))
+	r = s.do("GET", "/vaults/"+other+"/changes?since=0", a.token, nil)
+	if tm := int64(r.body["changes"].([]any)[0].(map[string]any)["time"].(float64)); tm < before || tm >= ahead {
+		t.Fatalf("other vault's time: %d", tm)
 	}
 }

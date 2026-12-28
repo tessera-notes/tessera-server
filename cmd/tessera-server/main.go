@@ -14,10 +14,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tessera-notes/tessera-server/internal/admin"
 	"github.com/tessera-notes/tessera-server/internal/api"
 	"github.com/tessera-notes/tessera-server/internal/blobs"
 	"github.com/tessera-notes/tessera-server/internal/config"
 	"github.com/tessera-notes/tessera-server/internal/housekeeping"
+	"github.com/tessera-notes/tessera-server/internal/lockfile"
 	"github.com/tessera-notes/tessera-server/internal/store"
 	"github.com/tessera-notes/tessera-server/internal/version"
 )
@@ -49,8 +51,8 @@ func run(ctx context.Context, log *slog.Logger) error {
 		return err
 	}
 	// Released last, after the database is closed.
-	release, err := lockFile(filepath.Join(cfg.DataDir, serverLock))
-	if errors.Is(err, errLocked) {
+	release, err := lockfile.Lock(filepath.Join(cfg.DataDir, lockfile.Server))
+	if errors.Is(err, lockfile.ErrLocked) {
 		return fmt.Errorf("another server is running on %s, or a restore is in progress", cfg.DataDir)
 	}
 	if err != nil {
@@ -101,7 +103,7 @@ func run(ctx context.Context, log *slog.Logger) error {
 	hkDone := make(chan struct{})
 	go func() {
 		defer close(hkDone)
-		housekeeping.Loop(hk, st, disk, cfg.Retention(), 24*time.Hour, log)
+		housekeeping.Loop(hk, st, disk, admin.New(st, admin.EnvOf(cfg)).Periods, 24*time.Hour, log)
 	}()
 	defer func() { stopHK(); <-hkDone }()
 	go func() { errc <- srv.Serve(ln) }()

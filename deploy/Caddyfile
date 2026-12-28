@@ -1,5 +1,9 @@
 # Caddy fetches and renews the certificate by itself, and passes WebSockets
 # through without extra settings.
 {$TESSERA_DOMAIN} {
+	# Only the backup container uses these, and it reaches the server on
+	# this network, never through Caddy.
+	@backup path /api/v1/admin/backup-*
+	respond @backup 404
 	reverse_proxy tessera-server:8484
 }

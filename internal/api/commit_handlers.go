@@ -45,7 +45,7 @@ func (s *Server) routeCommits() {
 			writeError(w, 400, "bad_request")
 			return
 		}
-		page, err := s.vaults.Changes(r.PathValue("id"), session(r).UserID, since, limit)
+		page, err := s.vaults.Changes(r.PathValue("id"), session(r).UserID, since, limit, r.URL.Query().Get("since_generation"))
 		if err != nil {
 			s.fail(w, vaultErr(err))
 			return

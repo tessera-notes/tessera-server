@@ -28,7 +28,7 @@ func (s *testServer) age(vault string, days int64) {
 
 func (s *testServer) housekeep() housekeeping.Report {
 	s.t.Helper()
-	r, err := housekeeping.Run(context.Background(), s.store, blobs.NewDisk(filepath.Join(s.dataDir, "blobs")), time.Now(), 30*24*time.Hour)
+	r, err := housekeeping.Run(context.Background(), s.store, blobs.NewDisk(filepath.Join(s.dataDir, "blobs")), time.Now(), config.Periods{Versions: 30 * 24 * time.Hour, Deleted: 30 * 24 * time.Hour})
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -136,23 +136,29 @@ func TestChangesSincePrunedSeq(t *testing.T) {
 
 func TestTombstoneHiddenFromDeletedList(t *testing.T) {
 	s, a, v := setupVault(t)
-	old, recent := b64(16), b64(16)
-	s.commit(a, v, change(old, 0, nil), change(recent, 0, nil))
-	d := change(old, 1, nil)
-	d["deleted"] = true
-	s.commit(a, v, d)
-	s.age(v, 31)
-	d = change(recent, 1, nil)
-	d["deleted"] = true
-	s.commit(a, v, d)
+	old, older, recent := b64(16), b64(16), b64(16)
+	s.commit(a, v, change(old, 0, nil), change(older, 0, nil), change(recent, 0, nil))
+	del := func(file string) {
+		t.Helper()
+		d := change(file, 1, nil)
+		d["deleted"] = true
+		s.commit(a, v, d)
+	}
+	del(old)
+	s.age(v, 40)
+	del(older)
+	s.age(v, 51)
+	del(recent)
+	// Deleted 91, 51 and 0 days ago: past the version retention of 30, the
+	// list still offers what is younger than the deleted retention of 90.
 	var list []map[string]any
 	r := s.do("GET", "/vaults/"+v+"/deleted", a.token, nil)
-	if err := jsonUnmarshal(r.raw, &list); err != nil || len(list) != 1 || list[0]["fileId"] != recent {
+	if err := jsonUnmarshal(r.raw, &list); err != nil || len(list) != 2 || list[0]["fileId"] != older || list[1]["fileId"] != recent {
 		t.Fatalf("deleted: %s", r.raw)
 	}
 	// The hidden tombstone is still in the change log.
 	got, _ := s.changesSince(a, v, 0)
-	if len(got) != 4 {
+	if len(got) != 6 {
 		t.Fatalf("changes: %v", got)
 	}
 }
@@ -267,5 +273,52 @@ func TestAdminHousekeepingOutlivesTheRequest(t *testing.T) {
 	}
 	if last, _ := housekeeping.Last(s.store); last != nil {
 		t.Fatal("a cancelled run stored a report")
+	}
+}
+
+func TestHousekeepingPreviewDeletesNothing(t *testing.T) {
+	s, a, v := setupVault(t)
+	b := s.signup("b@example.com")
+	live, gone := b64(16), b64(16)
+	old := s.blob(a, v)
+	kept := s.blob(a, v)
+	s.commit(a, v, change(live, 0, old), change(gone, 0, kept))
+	s.commit(a, v, change(live, 1, s.blob(a, v)))
+	del := change(gone, 1, nil)
+	del["deleted"] = true
+	s.commit(a, v, del)
+	s.age(v, 40)
+
+	preview := func(query string, versions, deleted, bytes float64) {
+		t.Helper()
+		r := s.do("GET", "/admin/housekeeping/preview"+query, a.token, nil)
+		if r.status != 200 || len(r.body) != 3 || r.body["versions"] != versions || r.body["deletedFiles"] != deleted || r.body["bytes"] != bytes {
+			t.Fatalf("preview %q: %d %s", query, r.status, r.raw)
+		}
+	}
+	// The values in effect, then lower ones.
+	preview("", 1, 0, 10)
+	preview("?retentionDays=30&deletedRetentionDays=30", 1, 1, 20)
+	preview("?deletedRetentionDays=39", 1, 1, 20)
+	preview("?retentionDays=50", 0, 0, 0)
+	preview("?retentionDays=91", 0, 0, 0)
+	for _, q := range []string{"?retentionDays=0", "?retentionDays=x", "?deletedRetentionDays=36501", "?retentionDays=50&deletedRetentionDays=40"} {
+		if r := s.do("GET", "/admin/housekeeping/preview"+q, a.token, nil); r.status != 400 {
+			t.Fatalf("%s: %d %s", q, r.status, r.raw)
+		}
+	}
+	if r := s.do("GET", "/admin/housekeeping/preview", b.token, nil); r.status != 403 {
+		t.Fatalf("non-admin: %d %s", r.status, r.raw)
+	}
+	if got, _ := s.changesSince(a, v, 0); len(got) != 4 {
+		t.Fatalf("changes after previews: %v", got)
+	}
+	for _, id := range []string{old, kept} {
+		if r := s.do("GET", "/vaults/"+v+"/blobs/"+id, a.token, nil); r.status != 200 {
+			t.Fatalf("blob after previews: %d", r.status)
+		}
+	}
+	if st := s.do("GET", "/admin/stats", a.token, nil); st.body["blobs"] != 3.0 || st.body["lastHousekeeping"] != nil {
+		t.Fatalf("stats after previews: %s", st.raw)
 	}
 }

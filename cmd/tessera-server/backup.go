@@ -1,100 +1,19 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
-	"time"
+	"strings"
 
+	"github.com/tessera-notes/tessera-server/internal/backup"
 	"github.com/tessera-notes/tessera-server/internal/housekeeping"
+	"github.com/tessera-notes/tessera-server/internal/lockfile"
 	"github.com/tessera-notes/tessera-server/internal/store"
 )
-
-// backupPause is how long blob deletion stays paused after a backup, so the
-// blobs folder can be copied.
-const backupPause = time.Hour
-
-// backup copies the database of dataDir, which may be in use, to dest. Blob
-// deletion is paused meanwhile and for backupPause afterwards, so the blobs
-// the copy references stay until they are copied too. A failed backup puts
-// back the pause there was before it, if any (an earlier backup's).
-func backup(ctx context.Context, dataDir, dest string) (err error) {
-	release, err := lockFile(filepath.Join(dataDir, backupLock))
-	if errors.Is(err, errLocked) {
-		return errors.New("another backup or restore is running")
-	}
-	if err != nil {
-		return err
-	}
-	defer release()
-	if err := mustNotExist(dest); err != nil {
-		return err
-	}
-	st, err := store.Open(filepath.Join(dataDir, "tessera.db"))
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-	previous, err := st.Setting(housekeeping.KeyBlobDeletesPausedUntil)
-	if err != nil {
-		return err
-	}
-	pause := func() error {
-		until := strconv.FormatInt(time.Now().Add(backupPause).Unix(), 10)
-		return st.SetSetting(housekeeping.KeyBlobDeletesPausedUntil, until)
-	}
-	if err := pause(); err != nil {
-		return err
-	}
-	defer func() {
-		if err == nil {
-			return
-		}
-		var e error
-		if previous == "" {
-			_, e = st.DB.Exec(`DELETE FROM settings WHERE key = ?`, housekeeping.KeyBlobDeletesPausedUntil)
-		} else {
-			e = st.SetSetting(housekeeping.KeyBlobDeletesPausedUntil, previous)
-		}
-		if e != nil {
-			err = errors.Join(err, fmt.Errorf("blob deletion stays paused for an hour: %w", e))
-		}
-	}()
-
-	// The copy is made and checked beside dest and then renamed, so dest
-	// is never a partial or unchecked file. The temporary file is private
-	// (the database holds password hashes and the server secret), and
-	// SQLite accepts an empty file as the target.
-	f, err := os.CreateTemp(filepath.Dir(dest), ".tessera-backup-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	f.Close()
-	defer removeDatabase(tmp)
-	if _, err := st.DB.ExecContext(ctx, `VACUUM INTO ?`, tmp); err != nil {
-		return fmt.Errorf("copy the database: %w", err)
-	}
-	if err := store.Check(tmp); err != nil {
-		return fmt.Errorf("the copy is not usable: %w", err)
-	}
-	if err := syncPath(tmp); err != nil {
-		return err
-	}
-	// The hour counts from the end of the backup.
-	if err := pause(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dest); err != nil {
-		return err
-	}
-	return syncPath(filepath.Dir(dest))
-}
 
 // restore replaces the database of dataDir with the backup at src, keeping
 // the old one, and signs everyone out. The server must be stopped.
@@ -103,11 +22,11 @@ func restore(dataDir, src string, stdout io.Writer) error {
 		return err
 	}
 	for _, l := range []struct{ name, held string }{
-		{serverLock, "the server is running; stop it first"},
-		{backupLock, "a backup or restore is running"},
+		{lockfile.Server, "the server is running; stop it first"},
+		{lockfile.Backup, "a backup or restore is running"},
 	} {
-		release, err := lockFile(filepath.Join(dataDir, l.name))
-		if errors.Is(err, errLocked) {
+		release, err := lockfile.Lock(filepath.Join(dataDir, l.name))
+		if errors.Is(err, lockfile.ErrLocked) {
 			return errors.New(l.held)
 		}
 		if err != nil {
@@ -118,31 +37,26 @@ func restore(dataDir, src string, stdout io.Writer) error {
 	db := filepath.Join(dataDir, "tessera.db")
 	old := db + ".before-restore"
 	for _, p := range []string{old, old + "-wal"} {
-		if err := mustNotExist(p); err != nil {
+		if err := backup.MustNotExist(p); err != nil {
 			return fmt.Errorf("%w: it holds the database from before an earlier restore; move it elsewhere first", err)
 		}
 	}
-	// A database copied by hand while in use has writes in a file beside
-	// it, which would be lost.
-	if fi, err := os.Stat(src + "-wal"); err == nil && fi.Size() > 0 {
-		return fmt.Errorf("%s-wal exists, so %s is not a complete copy; restore a file made by the backup command", src, src)
+	if err := mustBeComplete(src); err != nil {
+		return err
 	}
 
 	// The backup is prepared beside the database and moved into place only
 	// when it is ready, so a failure changes nothing.
 	staged := db + ".restoring"
-	removeDatabase(staged)
-	defer removeDatabase(staged)
-	if err := copyPrivate(src, staged); err != nil {
+	backup.RemoveDatabase(staged)
+	defer backup.RemoveDatabase(staged)
+	if err := copyChecked(src, staged); err != nil {
 		return err
-	}
-	if err := store.Check(staged); err != nil {
-		return fmt.Errorf("%s: %w", src, err)
 	}
 	if err := signEveryoneOut(staged); err != nil {
 		return err
 	}
-	if err := syncPath(staged); err != nil {
+	if err := backup.SyncPath(staged); err != nil {
 		return err
 	}
 
@@ -163,7 +77,7 @@ func restore(dataDir, src string, stdout io.Writer) error {
 	if err := os.Rename(staged, db); err != nil {
 		return err
 	}
-	if err := syncPath(dataDir); err != nil {
+	if err := backup.SyncPath(dataDir); err != nil {
 		return err
 	}
 	fmt.Fprintf(stdout, "Restored %s from %s.\n", db, src)
@@ -177,9 +91,12 @@ func restore(dataDir, src string, stdout io.Writer) error {
 
 // signEveryoneOut deletes every session, device and reset token of the
 // database at path, so none revoked since the backup comes back, and the
-// pause the backup was taken under. It starts a new server generation and
-// records each vault's head seq, so devices that synced past the backup
-// learn of the restore. It leaves a single file.
+// pause the backup was taken under. Every user's recovery words count as
+// not confirmed again: words made since the backup do not work on the
+// restored server, so the app asks everyone to type theirs. It starts a new server generation and
+// adds it to the backup's history of restores with each vault's head seq,
+// so devices that synced past the backup, through this restore or earlier
+// ones, learn of it. It leaves a single file.
 func signEveryoneOut(path string) error {
 	st, err := store.Open(path)
 	if err != nil {
@@ -191,7 +108,7 @@ func signEveryoneOut(path string) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, q := range []string{`DELETE FROM sessions`, `DELETE FROM devices`, `DELETE FROM reset_tokens`} {
+	for _, q := range []string{`DELETE FROM sessions`, `DELETE FROM devices`, `DELETE FROM reset_tokens`, `UPDATE users SET recovery_confirmed_at = NULL`} {
 		if _, err := tx.Exec(q); err != nil {
 			return err
 		}
@@ -199,12 +116,15 @@ func signEveryoneOut(path string) error {
 	if _, err := tx.Exec(`DELETE FROM settings WHERE key = ?`, housekeeping.KeyBlobDeletesPausedUntil); err != nil {
 		return err
 	}
-	for _, q := range []string{`DELETE FROM restored_heads`, `INSERT INTO restored_heads (vault_id, head_seq) SELECT id, head_seq FROM vaults`} {
-		if _, err := tx.Exec(q); err != nil {
-			return err
-		}
+	gen := store.NewGeneration()
+	var seq int64
+	if err := tx.QueryRow(`INSERT INTO restores (generation, at) VALUES (?, ?) RETURNING seq`, gen, store.Now()).Scan(&seq); err != nil {
+		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, store.KeyGeneration, store.NewGeneration()); err != nil {
+	if _, err := tx.Exec(`INSERT INTO restore_heads (restore_seq, vault_id, head_seq) SELECT ?, id, head_seq FROM vaults`, seq); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, store.KeyGeneration, gen); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -218,22 +138,102 @@ func signEveryoneOut(path string) error {
 	return st.Close()
 }
 
-func mustNotExist(path string) error {
-	_, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+// mustBeComplete refuses a database copied by hand while in use: it has
+// writes in a file beside it, which would be lost.
+func mustBeComplete(src string) error {
+	if fi, err := os.Stat(src + "-wal"); err == nil && fi.Size() > 0 {
+		return fmt.Errorf("%s-wal exists, so %s is not a complete copy; restore a file made by the backup command", src, src)
 	}
+	return nil
+}
+
+// copyChecked copies the backup at src to the new file dest and checks it.
+func copyChecked(src, dest string) error {
+	if err := copyPrivate(src, dest); err != nil {
+		return err
+	}
+	if err := store.Check(dest); err != nil {
+		return fmt.Errorf("%s: %w", src, err)
+	}
+	return nil
+}
+
+// checkOnly makes restore's checks of the backup at src and, unless
+// blobsList is empty, writes the blobs it references to that new file, one
+// path in the blobs folder a line. It works on a private copy and needs no data folder.
+func checkOnly(src, blobsList string, stdout io.Writer) error {
+	if blobsList != "" {
+		if err := backup.MustNotExist(blobsList); err != nil {
+			return err
+		}
+	}
+	if err := mustBeComplete(src); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "tessera-check-*")
 	if err != nil {
 		return err
 	}
-	return fmt.Errorf("%s exists", path)
+	defer os.RemoveAll(dir)
+	db := filepath.Join(dir, "tessera.db")
+	if err := copyChecked(src, db); err != nil {
+		return err
+	}
+	paths, err := referencedBlobs(db)
+	if err != nil {
+		return fmt.Errorf("%s: %w", src, err)
+	}
+	if blobsList != "" {
+		if err := writeNew(blobsList, paths); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(stdout, "%s passes the checks and references %d blobs. Nothing was restored.\n", src, len(paths))
+	return nil
 }
 
-// removeDatabase removes a temporary database and SQLite's files beside it.
-func removeDatabase(path string) {
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		os.Remove(path + suffix)
+// referencedBlobs are the blobs the changes of the database at path refer
+// to, each once, sorted, as <vault id>/<blob id>: where blobs.Disk keeps it
+// in the blobs folder.
+func referencedBlobs(path string) ([]string, error) {
+	st, err := store.Open(path)
+	if err != nil {
+		return nil, err
 	}
+	defer st.Close()
+	rows, err := st.DB.Query(`SELECT DISTINCT vault_id || '/' || content_blob_id AS path FROM changes WHERE content_blob_id IS NOT NULL ORDER BY path`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		paths = append(paths, p)
+	}
+	return paths, rows.Err()
+}
+
+// writeNew writes lines to a new file, never over an existing one.
+func writeNew(path string, lines []string) (err error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			os.Remove(path)
+		}
+	}()
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(l + "\n")
+	}
+	_, err = f.WriteString(b.String())
+	return errors.Join(err, f.Close())
 }
 
 // copyPrivate copies src to the new file dest, readable by its owner only.
@@ -249,13 +249,4 @@ func copyPrivate(src, dest string) error {
 	}
 	_, err = io.Copy(out, in)
 	return errors.Join(err, out.Close())
-}
-
-// syncPath flushes a file or folder to disk.
-func syncPath(path string) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	return errors.Join(f.Sync(), f.Close())
 }

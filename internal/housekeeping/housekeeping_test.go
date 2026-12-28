@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/tessera-notes/tessera-server/internal/blobs"
+	"github.com/tessera-notes/tessera-server/internal/config"
 	"github.com/tessera-notes/tessera-server/internal/ids"
 	"github.com/tessera-notes/tessera-server/internal/store"
 	"github.com/tessera-notes/tessera-server/internal/vaults"
@@ -121,7 +122,7 @@ func (f *fixture) versions(file string) []int64 {
 
 func (f *fixture) run(at time.Time) Report {
 	f.t.Helper()
-	r, err := Run(context.Background(), f.st, f.disk, at, retention)
+	r, err := Run(context.Background(), f.st, f.disk, at, config.Periods{Versions: retention, Deleted: retention})
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -217,6 +218,59 @@ func TestPruneReplacedVersions(t *testing.T) {
 	}
 }
 
+func TestPruneJudgesByNextVersion(t *testing.T) {
+	f := newFixture(t)
+	// a: v2 was stamped earlier than v1 by a clock step, so it was
+	// written after v1 in real time, however old its stamp looks.
+	a := ids.New()
+	f.change(a, false, nil, 10*day)
+	f.change(a, false, nil, 40*day)
+	// b: v3 was stamped earlier than v2 by a clock step. Pruning v2 by
+	// its successor's stamp would leave v1 to be judged by v3.
+	b := ids.New()
+	f.change(b, false, nil, 60*day)
+	f.change(b, false, nil, 10*day)
+	f.change(b, false, nil, 40*day)
+	// c: v2 was pruned before this rule, while v1 was kept: nothing says
+	// when v1 was replaced, so it stays.
+	c := ids.New()
+	f.change(c, false, nil, 100*day)
+	f.change(c, false, nil, 95*day)
+	f.change(c, false, nil, 90*day)
+	f.change(c, false, nil, 80*day)
+	f.exec(`DELETE FROM changes WHERE vault_id = ? AND file_id = ? AND version = 2`, f.vault, c)
+
+	for i := 0; i < 2; i++ {
+		f.run(f.now)
+	}
+	for _, w := range []struct {
+		file string
+		want []int64
+	}{{a, []int64{1, 2}}, {b, []int64{1, 2, 3}}, {c, []int64{1, 4}}} {
+		if got := f.versions(w.file); !same(got, w.want...) {
+			t.Fatalf("file %s: %v, want %v", w.file, got, w.want)
+		}
+	}
+	// Still kept the day before the newer stamp is old enough.
+	f.run(f.now.Add(19 * day))
+	if got := f.versions(b); !same(got, 1, 2, 3) {
+		t.Fatalf("b after 19 days: %v", got)
+	}
+	if got := f.versions(a); !same(got, 1, 2) {
+		t.Fatalf("a after 19 days: %v", got)
+	}
+	// Then both go.
+	f.run(f.now.Add(21 * day))
+	for _, w := range []struct {
+		file string
+		want []int64
+	}{{a, []int64{2}}, {b, []int64{3}}, {c, []int64{1, 4}}} {
+		if got := f.versions(w.file); !same(got, w.want...) {
+			t.Fatalf("later file %s: %v, want %v", w.file, got, w.want)
+		}
+	}
+}
+
 func TestTombstoneKeptForever(t *testing.T) {
 	f := newFixture(t)
 	old := f.blob(100, 200*day)
@@ -228,7 +282,8 @@ func TestTombstoneKeptForever(t *testing.T) {
 	fresh := ids.New()
 	f.change(fresh, false, nil, 10*day)
 	f.change(fresh, true, nil, 5*day)
-	// Deleted, re-created and deleted again: only the newest counts.
+	// Deleted, re-created and deleted again: only the newest tombstone's
+	// age counts, so every version stays.
 	again := ids.New()
 	f.change(again, false, nil, 300*day)
 	f.change(again, true, nil, 250*day)
@@ -236,7 +291,7 @@ func TestTombstoneKeptForever(t *testing.T) {
 	f.change(again, true, nil, 10*day)
 
 	r := f.run(f.now)
-	if r.Tombstones != 2 || r.Versions != 1 || r.Blobs != 1 || r.BytesFreed != 100 {
+	if r.Tombstones != 2 || r.Versions != 0 || r.Blobs != 1 || r.BytesFreed != 100 {
 		t.Fatalf("report: %+v", r)
 	}
 	if got := f.versions(gone); !same(got, 3) {
@@ -245,11 +300,26 @@ func TestTombstoneKeptForever(t *testing.T) {
 	if got := f.versions(fresh); !same(got, 1, 2) {
 		t.Fatalf("fresh: %v", got)
 	}
-	if got := f.versions(again); !same(got, 2, 3, 4) {
+	if got := f.versions(again); !same(got, 1, 2, 3, 4) {
 		t.Fatalf("again: %v", got)
 	}
 	if f.onDisk(old) || f.count(`SELECT COUNT(*) FROM blobs WHERE id = ?`, old) != 0 || f.owned() != 0 {
 		t.Fatalf("blob of the deleted file stayed")
+	}
+	// The deleted-files list hides tombstones older than the retention
+	// period; the change log still has them.
+	svc := vaults.New(f.st, f.disk, 1<<20, func() (int64, error) { return 0, nil }, func() (time.Duration, error) { return retention, nil })
+	list, err := svc.Deleted(f.vault, f.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 2 || list[0].FileID != fresh || list[1].FileID != again {
+		t.Fatalf("deleted list: %+v", list)
+	}
+	// Nor does a longer period bring back one with nothing left to restore.
+	svc = vaults.New(f.st, f.disk, 1<<20, func() (int64, error) { return 0, nil }, func() (time.Duration, error) { return 10 * 365 * day, nil })
+	if list, err = svc.Deleted(f.vault, f.owner); err != nil || len(list) != 2 || list[0].FileID != fresh || list[1].FileID != again {
+		t.Fatalf("deleted list with a longer period: %+v %v", list, err)
 	}
 	// Years later the tombstone and the files row are still there.
 	for i := 0; i < 2; i++ {
@@ -264,15 +334,134 @@ func TestTombstoneKeptForever(t *testing.T) {
 	if n := f.count(`SELECT version FROM files WHERE vault_id = ? AND file_id = ?`, f.vault, gone); n != 3 {
 		t.Fatalf("files row: %d", n)
 	}
-	// The deleted-files list hides tombstones older than the retention
-	// period; the change log still has them.
-	svc := vaults.New(f.st, f.disk, 1<<20, func() (int64, error) { return 0, nil }, retention)
-	list, err := svc.Deleted(f.vault, f.owner)
+	// With every earlier version pruned, the list offers nothing.
+	if list, err = svc.Deleted(f.vault, f.owner); err != nil || len(list) != 0 {
+		t.Fatalf("deleted list with nothing left: %+v %v", list, err)
+	}
+}
+
+func TestDeletedRetentionKeepsDeletedLonger(t *testing.T) {
+	f := newFixture(t)
+	keep := config.Periods{Versions: retention, Deleted: 90 * day}
+	run := func(at time.Time) Report {
+		t.Helper()
+		r, err := Run(context.Background(), f.st, f.disk, at, keep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	content := f.blob(100, 100*day)
+	gone := ids.New()
+	f.change(gone, false, &content, 100*day)
+	f.change(gone, true, nil, 60*day)
+	// A live file of the same age keeps only the version retention.
+	live := ids.New()
+	f.change(live, false, nil, 100*day)
+	f.change(live, false, nil, 60*day)
+	// Deleted and then re-created is live again.
+	back := ids.New()
+	f.change(back, false, nil, 100*day)
+	f.change(back, true, nil, 80*day)
+	f.change(back, false, nil, 60*day)
+
+	r := run(f.now)
+	if r.Versions != 3 || r.Tombstones != 0 || r.Blobs != 0 {
+		t.Fatalf("report: %+v", r)
+	}
+	if got := f.versions(gone); !same(got, 1, 2) || !f.onDisk(content) {
+		t.Fatalf("gone: %v", got)
+	}
+	if got := f.versions(live); !same(got, 2) {
+		t.Fatalf("live: %v", got)
+	}
+	if got := f.versions(back); !same(got, 3) {
+		t.Fatalf("back: %v", got)
+	}
+	// The tombstone turns 90 days old and is not yet older.
+	if run(f.now.Add(30 * day)); !same(f.versions(gone), 1, 2) {
+		t.Fatalf("at 90 days: %v", f.versions(gone))
+	}
+	r = run(f.now.Add(31 * day))
+	if r.Tombstones != 1 || r.Versions != 0 || r.Blobs != 1 || r.BytesFreed != 100 {
+		t.Fatalf("after 90 days: %+v", r)
+	}
+	if got := f.versions(gone); !same(got, 2) || f.onDisk(content) {
+		t.Fatalf("gone after 90 days: %v", got)
+	}
+}
+
+func TestRecentlyDeletedKeepsEveryVersion(t *testing.T) {
+	f := newFixture(t)
+	keep := config.Periods{Versions: retention, Deleted: 90 * day}
+	first, second := f.blob(10, 200*day), f.blob(20, 100*day)
+	file := ids.New()
+	f.change(file, false, &first, 200*day)
+	f.change(file, false, &second, 100*day)
+	f.change(file, true, nil, day)
+
+	p, err := MakePreview(context.Background(), f.st, f.now, keep)
+	if err != nil || p != (Preview{}) {
+		t.Fatalf("preview: %+v %v", p, err)
+	}
+	r, err := Run(context.Background(), f.st, f.disk, f.now, keep)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(list) != 2 || list[0].FileID != fresh || list[1].FileID != again {
-		t.Fatalf("deleted list: %+v", list)
+	if r.Versions != 0 || r.Tombstones != 0 || r.Blobs != 0 {
+		t.Fatalf("report: %+v", r)
+	}
+	if got := f.versions(file); !same(got, 1, 2, 3) || !f.onDisk(first) || !f.onDisk(second) {
+		t.Fatalf("versions: %v", got)
+	}
+	// Once the tombstone itself is past the period, the older rows go.
+	if r, err = Run(context.Background(), f.st, f.disk, f.now.Add(90*day), keep); err != nil || r.Tombstones != 2 {
+		t.Fatalf("later: %+v %v", r, err)
+	}
+	if got := f.versions(file); !same(got, 3) {
+		t.Fatalf("later versions: %v", got)
+	}
+}
+
+func TestPreviewMatchesTheRun(t *testing.T) {
+	f := newFixture(t)
+	keep := config.Periods{Versions: retention, Deleted: 90 * day}
+	// More rows than one batch.
+	for i := 0; i < 600; i++ {
+		file := ids.New()
+		f.change(file, false, nil, 100*day)
+		f.change(file, false, nil, 90*day)
+	}
+	// A blob only pruned rows name, one a kept row names too, one already
+	// unused, and one too young to go.
+	freed, shared, unused := f.blob(1, 100*day), f.blob(2, 100*day), f.blob(4, 100*day)
+	f.blob(8, time.Hour)
+	a := ids.New()
+	f.change(a, false, &freed, 100*day)
+	f.change(a, false, &shared, 99*day)
+	f.change(a, false, &shared, 98*day)
+	gone := ids.New()
+	f.change(gone, false, nil, 200*day)
+	f.change(gone, false, nil, 150*day)
+	f.change(gone, true, nil, 100*day)
+	rows := f.count(`SELECT COUNT(*) FROM changes`)
+
+	p, err := MakePreview(context.Background(), f.st, f.now, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p != (Preview{Versions: 602, DeletedFiles: 1, Bytes: 5}) {
+		t.Fatalf("preview: %+v", p)
+	}
+	if n := f.count(`SELECT COUNT(*) FROM changes`); n != rows || !f.onDisk(freed) || !f.onDisk(unused) || f.count(`SELECT COUNT(*) FROM blobs`) != 4 {
+		t.Fatalf("the preview deleted something: %d rows of %d", n, rows)
+	}
+	r, err := Run(context.Background(), f.st, f.disk, f.now, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Versions != p.Versions || r.Tombstones != 2 || r.BytesFreed != p.Bytes {
+		t.Fatalf("run %+v, preview %+v", r, p)
 	}
 }
 
@@ -453,7 +642,10 @@ func TestReportStoredAndRecount(t *testing.T) {
 	if err != nil || got == nil || *got != r || r.At != f.now.UnixMilli() {
 		t.Fatalf("last: %+v %v, ran %+v", got, err, r)
 	}
-	if _, err := Run(context.Background(), f.st, f.disk, f.now, 0); err == nil {
+	if _, err := Run(context.Background(), f.st, f.disk, f.now, config.Periods{}); err == nil {
 		t.Fatal("a zero retention ran")
+	}
+	if _, err := Run(context.Background(), f.st, f.disk, f.now, config.Periods{Versions: retention, Deleted: day}); err == nil {
+		t.Fatal("a deleted retention below the version retention ran")
 	}
 }
