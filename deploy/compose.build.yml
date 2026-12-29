@@ -1,0 +1,11 @@
+# Build the server from this checkout instead of running the published image.
+# Add it after the recipe in .env, for example:
+#   COMPOSE_FILE=compose.caddy.yml:compose.build.yml
+# With backups, add compose.backup.build.yml as well:
+#   COMPOSE_FILE=compose.caddy.yml:compose.backup.yml:compose.build.yml:compose.backup.build.yml
+# Then: docker compose up -d --build
+
+services:
+  server:
+    build: ..
+    image: tessera-server:source

@@ -11,7 +11,7 @@ CHECK_PORT ?= 8494
 CHECK_NET ?= 10.213.87
 # A separate project, so that a real deployment on this machine is not touched.
 CHECK_COMPOSE := TESSERA_PORT=$(CHECK_PORT) TESSERA_NET=$(CHECK_NET) \
-	docker compose --env-file /dev/null -p tessera-check -f deploy/compose.proxy.yml
+	docker compose --env-file /dev/null -p tessera-check -f deploy/compose.proxy.yml -f deploy/compose.build.yml
 
 CREATE_BUILDER = docker buildx inspect $(BUILDER) >/dev/null 2>&1 || docker buildx create --name $(BUILDER) --driver docker-container --driver-opt image=$(BUILDKIT_IMAGE)
 BUILD_IMAGE = docker buildx build --builder $(BUILDER) --platform $(PLATFORMS) --output type=cacheonly .

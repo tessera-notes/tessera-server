@@ -12,8 +12,9 @@ services:
   backup:
     build:
       context: ./backup
-      additional_contexts:
-        server: service:server
+      args:
+        # The same server version as the server service, for checking restores.
+        SERVER_IMAGE: ghcr.io/tessera-notes/tessera-server:${TESSERA_VERSION:-latest}
     restart: unless-stopped
     init: true
     # restic recognises the locks of a killed run by this name.

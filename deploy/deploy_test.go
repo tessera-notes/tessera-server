@@ -97,7 +97,7 @@ func TestDockerCheckLeavesARealDeploymentAndNothingBehind(t *testing.T) {
 
 func TestBackupContainerCanOnlyReadAndNeedsNoDocker(t *testing.T) {
 	s := read(t, "compose.backup.yml")
-	for _, want := range []string{"      - data:/data:ro\n", "server: service:server", "cap_drop:", "no-new-privileges:true", "create_host_path: false"} {
+	for _, want := range []string{"      - data:/data:ro\n", "SERVER_IMAGE: ghcr.io/tessera-notes/tessera-server:${TESSERA_VERSION:-latest}", "cap_drop:", "no-new-privileges:true", "create_host_path: false"} {
 		if !strings.Contains(s, want) {
 			t.Errorf("compose.backup.yml lacks %q", want)
 		}
@@ -134,5 +134,52 @@ func TestBackupScriptNeverPrintsItsSecrets(t *testing.T) {
 		if out, err := exec.Command("sh", "-n", f).CombinedOutput(); err != nil {
 			t.Errorf("%s: %v %s", f, err, out)
 		}
+	}
+}
+
+const publishedImage = "image: ghcr.io/tessera-notes/tessera-server:${TESSERA_VERSION:-latest}"
+
+func TestRecipesRunThePublishedImage(t *testing.T) {
+	for _, f := range []string{"compose.caddy.yml", "compose.tailscale.yml", "compose.proxy.yml"} {
+		s := read(t, f)
+		if !strings.Contains(s, publishedImage) {
+			t.Errorf("%s does not run the published image", f)
+		}
+		if strings.Contains(s, "build:") {
+			t.Errorf("%s builds from source; that belongs in compose.build.yml", f)
+		}
+	}
+	if !regexp.MustCompile(`(?m)^#?TESSERA_VERSION=`).MatchString(read(t, ".env.example")) {
+		t.Error(".env.example does not say which version to run")
+	}
+}
+
+func TestBackupTakesTheServerFromTheSameImage(t *testing.T) {
+	d := read(t, "backup/Dockerfile")
+	for _, want := range []string{"ARG SERVER_IMAGE=ghcr.io/tessera-notes/tessera-server:latest", "FROM ${SERVER_IMAGE} AS server"} {
+		if !strings.Contains(d, want) {
+			t.Errorf("backup/Dockerfile lacks %q", want)
+		}
+	}
+}
+
+func TestBuildingFromSourceIsAnOverride(t *testing.T) {
+	s := read(t, "compose.build.yml")
+	if !strings.Contains(s, "    build: ..\n") {
+		t.Error("compose.build.yml does not build the server")
+	}
+	// Only the server: without the backup add-on, a backup entry here would
+	// be a service with no Dockerfile.
+	if strings.Contains(s, "backup:") {
+		t.Error("compose.build.yml mentions the backup service")
+	}
+	b := read(t, "compose.backup.build.yml")
+	for _, want := range []string{"SERVER_IMAGE: tessera-server-source", "tessera-server-source: service:server"} {
+		if !strings.Contains(b, want) {
+			t.Errorf("compose.backup.build.yml lacks %q", want)
+		}
+	}
+	if !strings.Contains(read(t, "../Makefile"), "-f deploy/compose.build.yml") {
+		t.Error("docker-check does not build the server from this checkout")
 	}
 }
