@@ -114,6 +114,8 @@ jobs:
           dir="tessera-server-deploy-$VERSION"
           mkdir -p "$dir/deploy"
           cp deploy/compose.*.yml deploy/Caddyfile deploy/tailscale-serve.json "$dir/deploy/"
+          # Building from source needs a git checkout, not this bundle.
+          rm "$dir/deploy/compose.build.yml" "$dir/deploy/compose.backup.build.yml"
           cp -r deploy/backup "$dir/deploy/backup"
           sed "s/^TESSERA_VERSION=.*/TESSERA_VERSION=$VERSION/" deploy/.env.example > "$dir/deploy/.env.example"
           cp docs/self-hosting.md LICENSE CHANGELOG.md "$dir/"
