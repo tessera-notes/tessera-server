@@ -1,12 +1,28 @@
-# tessera-server
+# Tessera server
 
-The sync server for Tessera: accounts, end-to-end encrypted vault storage, a change log per vault and WebSocket push. It never sees note contents or file names.
+The sync server for [Tessera](https://github.com/tessera-notes/tessera), a local-first Markdown notes app that opens Obsidian vaults as they are.
 
-Run it with `go run ./cmd/tessera-server`. It listens on `TESSERA_ADDR` (default `:8484`) and keeps its SQLite database and blobs in `TESSERA_DATA_DIR` (default `./data`). On first start it prints a one-time setup code that the first sign-up (the admin) must enter. Run the checks with `make check`.
+Notes are encrypted on each device before they leave it. The server stores and passes on encrypted data only: it never sees note contents, file names or passwords. It handles accounts, shared vaults with members and roles, a change log per vault with live updates, version history, and backups.
 
-## Running it for yourself and friends
+Status: public beta (0.1.0).
 
-[docs/self-hosting.md](docs/self-hosting.md) sets the server up with Docker: with your own domain, over Tailscale, or behind a reverse proxy you already have.
+## Run your own
+
+[docs/self-hosting.md](docs/self-hosting.md) sets it up with Docker in a few minutes, with your own domain, only over Tailscale, or behind a reverse proxy you already have. The image is `ghcr.io/tessera-notes/tessera-server` (amd64 and arm64).
+
+## Develop
+
+You need Go (the version in `go.mod`).
+
+- `go run ./cmd/tessera-server` starts it on `TESSERA_ADDR` (default `:8484`), with its SQLite database and files in `TESSERA_DATA_DIR` (default `./data`). The first start prints a one-time setup code for the first account, the admin.
+- `make check` runs the linters and tests.
+- `make docker-check` builds the image for amd64 and arm64 and starts a test deployment (needs Docker with buildx).
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) to propose a change, and [SECURITY.md](SECURITY.md) to report a vulnerability.
+
+## Not affiliated with Obsidian
+
+Tessera opens Obsidian vaults but is not affiliated with or endorsed by Obsidian.
 
 ## Licence
 
