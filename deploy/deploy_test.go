@@ -183,3 +183,24 @@ func TestBuildingFromSourceIsAnOverride(t *testing.T) {
 		t.Error("docker-check does not build the server from this checkout")
 	}
 }
+
+func TestLatestMovesOnlyAfterTheSmokeTest(t *testing.T) {
+	w := read(t, "../.github/workflows/release.yml")
+	image := w[strings.Index(w, "\n  image:\n"):strings.Index(w, "\n  smoke:\n")]
+	if strings.Contains(image, ":latest") {
+		t.Error("the image job pushes latest before the smoke test")
+	}
+	i := strings.Index(w, "\n  latest:\n")
+	if i < 0 {
+		t.Fatal("no job moves latest")
+	}
+	job := w[i:]
+	if j := strings.Index(job[1:], "\n  release:\n"); j >= 0 {
+		job = job[:j+1]
+	}
+	for _, want := range []string{"needs: [check, smoke]", "imagetools create", `if: needs.check.outputs.prerelease != 'true'`} {
+		if !strings.Contains(job, want) {
+			t.Errorf("the latest job lacks %q", want)
+		}
+	}
+}
