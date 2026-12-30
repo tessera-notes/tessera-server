@@ -1,10 +1,12 @@
 # The backup container: restic, the run.sh script and the server's binary,
 # which checks restored databases.
 #
-# "server" is not an image on a registry. It is the image of the server
-# service, built from the Dockerfile at the top of the repository and passed
-# in by compose.backup.yml (additional_contexts), so both containers run the
-# same build.
+# SERVER_IMAGE is the published server image of the same version
+# (compose.backup.yml). compose.build.yml replaces it with the server built
+# from this checkout, so both containers always run the same build.
+ARG SERVER_IMAGE=ghcr.io/tessera-notes/tessera-server:latest
+FROM ${SERVER_IMAGE} AS server
+
 FROM restic/restic:0.20.0
 RUN apk add --no-cache curl jq openssh-client tzdata
 # 65532 is the server's user: the database copy is readable by it alone. ssh

@@ -4,7 +4,9 @@ name: tessera
 
 services:
   server:
-    build: ..
+    # The published image (TESSERA_VERSION in .env). To build from this
+    # checkout instead, add compose.build.yml (see the guide).
+    image: ghcr.io/tessera-notes/tessera-server:${TESSERA_VERSION:-latest}
     restart: unless-stopped
     environment:
       TESSERA_SIGNUP_MODE: ${TESSERA_SIGNUP_MODE:-}

@@ -1,40 +1,43 @@
 # Running your own Tessera server
 
-This guide sets up a sync server for you and your friends with Docker. The server only ever stores encrypted notes: neither you nor anyone else with access to it can read their contents or file names.
+This guide sets up a Tessera sync server with Docker, for yourself, your family, a team, or anyone you invite. The server only ever stores encrypted notes: neither you nor anyone else with access to it can read their contents or file names.
 
-## Before you start
+## Quick start
 
-You need:
+For the most common setup, a machine on the internet with your own domain:
 
-- a machine that stays on (a small VPS or a home server, amd64 or arm64);
-- Docker with the Compose plugin (`docker compose version` should work);
-- `git`;
-- permission to run `docker` (use `sudo`, or add your user to the `docker` group).
+1. Point a DNS record (for example `sync.example.com`) at the machine, and open ports 80 and 443.
+2. [Get the files](#get-the-files) and, in `.env`, set `TESSERA_DOMAIN=sync.example.com`.
+3. Run `docker compose up -d`, then `docker compose logs server` for the one-time setup code.
+4. In the Tessera app, open Settings, Sync, **Create account** with `https://sync.example.com` and that code. You are the admin.
+5. Set `TESSERA_SIGNUP_MODE=invite` (see [Letting people in](#letting-people-in)) and set up [automatic backups](#automatic-backups).
 
-### Get the code
+The rest of this guide explains each step, the other ways to run it, and how to look after the server.
 
-The repository is private, so the server needs its own key to clone it. A **deploy key** is an SSH key that can read this one repository and nothing else.
+## What you need
 
-On the server:
+- A 64-bit Linux machine that stays on: a small VPS or a home server, amd64 (Intel, AMD) or arm64 (such as a Raspberry Pi 4 or 5, or an ARM VPS).
+- Memory: the server stays around 100 MB; 512 MB free for everything (Caddy or Tailscale included) is plenty.
+- Disk: about twice the size of everyone's notes and attachments, plus room for 30 days of older versions. A few GB is enough for most people.
+- Docker Engine with the Compose plugin, version 2.24 or newer (`docker compose version`).
+- Permission to run `docker` (use `sudo`, or add your user to the `docker` group).
+- For the domain recipe: a domain whose DNS you control, and ports 80 and 443 reachable from the internet. Nothing else may use those ports on the machine (if something does, use [recipe (c)](#c-behind-a-reverse-proxy-you-already-have)).
+
+### Get the files
+
+Each [release](https://github.com/tessera-notes/tessera-server/releases) has a small bundle with the Docker Compose files, the settings template and this guide. The server itself runs from the published image `ghcr.io/tessera-notes/tessera-server`, so there is nothing to build.
 
 ```sh
-ssh-keygen -t ed25519 -f ~/.ssh/tessera_deploy -N "" -C tessera-server
-cat ~/.ssh/tessera_deploy.pub
-```
-
-On GitHub, open the repository, then Settings, Deploy keys, Add deploy key. Paste the line you just printed and leave "Allow write access" **unticked**. (This needs admin rights on the repository. If you do not have them, send the line to the owner.)
-
-Back on the server:
-
-```sh
-GIT_SSH_COMMAND="ssh -i ~/.ssh/tessera_deploy -o IdentitiesOnly=yes" \
-  git clone git@github.com:tessera-notes/tessera-server.git
-git -C tessera-server config core.sshCommand "ssh -i ~/.ssh/tessera_deploy -o IdentitiesOnly=yes"
-cd tessera-server/deploy
+VERSION=0.1.0
+curl -fsSLO https://github.com/tessera-notes/tessera-server/releases/download/v$VERSION/tessera-server-deploy-$VERSION.tar.gz
+tar -xzf tessera-server-deploy-$VERSION.tar.gz
+cd tessera-server-deploy-$VERSION/deploy
 cp .env.example .env
 ```
 
-**Every command from here on runs in the `tessera-server/deploy` folder**, unless it says otherwise.
+Use the newest version from the releases page. `.env` already names that version in `TESSERA_VERSION`.
+
+**Every command from here on runs in this `deploy` folder**, unless it says otherwise.
 
 ## Choose a recipe
 
@@ -72,7 +75,7 @@ Set the choice in `.env` with the `COMPOSE_FILE` line, so that plain `docker com
    ```
 4. Start it:
    ```sh
-   docker compose up -d --build
+   docker compose up -d
    ```
 
 Caddy gets the certificate by itself. The server's address in the app is `https://sync.example.com`. If it does not answer, look at `docker compose logs caddy`: the usual causes are a DNS record that does not point here yet, or a closed port.
@@ -98,12 +101,12 @@ Nothing is opened to the internet. Everyone who syncs needs Tailscale on their d
    ```
 4. Start it:
    ```sh
-   docker compose up -d --build
+   docker compose up -d
    ```
 5. In the admin console, on the Machines page, find the new machine (`tessera`) and choose **Disable key expiry**, or it drops off your network after some months.
 6. The key is not needed again, since the login is kept. You can delete `tailscale.env` and revoke the key in the admin console.
 
-The server's address in the app is `https://tessera.<your-tailnet>.ts.net` (the Machines page shows the full name). The first request can take a little while, because the certificate is fetched then. For friends outside your tailnet, use **Share** on that machine. To check what Tailscale is doing: `docker compose logs tailscale`.
+The server's address in the app is `https://tessera.<your-tailnet>.ts.net` (the Machines page shows the full name). The first request can take a little while, because the certificate is fetched then. For people outside your tailnet, use **Share** on that machine. To check what Tailscale is doing: `docker compose logs tailscale`.
 
 ### (c) Behind a reverse proxy you already have
 
@@ -114,7 +117,7 @@ The server's address in the app is `https://tessera.<your-tailnet>.ts.net` (the 
    Set `TESSERA_PORT` too if 8484 is taken.
 2. Start it, and check that it answers:
    ```sh
-   docker compose up -d --build
+   docker compose up -d
    curl http://127.0.0.1:8484/api/v1/health
    ```
 3. Add a site to your proxy that serves HTTPS and passes everything to `127.0.0.1:8484`, including WebSockets, except the paths that start with `/api/v1/admin/backup-`. Only the [backup container](#automatic-backups) uses those, and it reaches the server on its own Docker network, never through the proxy. The backup token protects them anyway; refusing them at the proxy keeps strangers from even trying to guess it.
@@ -222,9 +225,9 @@ docker volume rm tessera_data
 docker compose up -d
 ```
 
-**Set up [automatic backups](#automatic-backups) before friends rely on the server.**
+**Set up [automatic backups](#automatic-backups) before anyone relies on the server.**
 
-## Letting friends in
+## Letting people in
 
 The sign-up mode decides who can create an account:
 
@@ -239,13 +242,13 @@ The sign-up mode decides who can create an account:
 As admin, Settings, Sync has a **Server admin** section. There you can:
 
 - set **Who can sign up**;
-- press **New sign-up code** and **Copy**, then send the code to a friend. Each code works once and expires after 7 days. When they create an account, the app asks for it in the **Sign-up code** field;
+- press **New sign-up code** and **Copy**, then send the code to the person you invite. Each code works once and expires after 7 days. When they create an account, the app asks for it in the **Sign-up code** field;
 - see each account's storage, set quotas, disable accounts and make other admins;
 - press **Clean up now** to free space from old versions at once.
 
 A setting chosen in the app wins over `.env`.
 
-A friend who forgets their password uses **Forgot password?** on the log-in form, with their 24 recovery words. You cannot reset it for them.
+Someone who forgets their password uses **Forgot password?** on the log-in form, with their 24 recovery words. You cannot reset it for them.
 
 ### If the admin section is out of reach
 
@@ -262,7 +265,7 @@ The `-u 65532:65532` runs the command as the same user as the server. Keep it on
 
 ## Automatic backups
 
-**Strongly recommended.** Your friends' notes are on this server, and a disk can die on any day. With this add-on, every night the server's data is encrypted and copied to **another machine you choose**, over SSH. It keeps 7 daily, 4 weekly and 6 monthly backups. Once a month it restores the latest one and checks it, and the app warns admins when backups fail or stop.
+**Strongly recommended.** Everyone's notes are on this server, and a disk can die on any day. With this add-on, every night the server's data is encrypted and copied to **another machine you choose**, over SSH. It keeps 7 daily, 4 weekly and 6 monthly backups. Once a month it restores the latest one and checks it, and the app warns admins when backups fail or stop.
 
 The other machine cannot read the backups: they are encrypted with a password that you keep.
 
@@ -474,7 +477,7 @@ Then remove the files the restore left, as shown at the end of the next part.
 
 If the old machine is lost, set the new one up **without starting anything** until the restore is done. A new, empty server would back itself up at night, and that empty backup would then be the newest.
 
-1. [Get the code](#get-the-code) and fill in `.env` for your recipe, but skip every `docker compose up`.
+1. [Get the files](#get-the-files) of the same version as the backup, and fill in `.env` for your recipe, but skip every `docker compose up`.
 2. Do steps 2 to 5 of [Automatic backups](#automatic-backups), with one difference in step 2: do **not** make a new password. Run these instead, and paste your saved password into the file:
    ```sh
    mkdir -m 700 backup-secrets
@@ -534,20 +537,61 @@ Press **Reconnect**. This is needed once for **each vault on each device** that 
 
 ## Upgrading
 
-Take a backup first: a newer version may change the database, and an older one cannot read it. Then:
+New versions are listed on the [releases page](https://github.com/tessera-notes/tessera-server/releases), with what changed. Read the notes first: they say when the Compose files changed too.
+
+1. Take a backup ([by hand](#backups-by-hand), or check that last night's automatic backup worked). A newer version may change the database, and an older version cannot read it afterwards.
+2. In `.env`, set `TESSERA_VERSION` to the new version, such as `TESSERA_VERSION=0.2.0`.
+3. If the notes say the Compose files changed, [get the new bundle](#get-the-files) and copy your `.env` (and `backup-secrets/`, `tailscale.env` or `compose.local.yml`, if you have them) into its `deploy` folder.
+4. Fetch and restart:
+   ```sh
+   docker compose pull
+   docker compose up -d --build
+   ```
+   (`--build` rebuilds the backup container, if you use it, for the new version.)
+
+**Going back to an older version** is only safe with the backup from before the upgrade: set the old `TESSERA_VERSION` again, then [restore that backup](#restoring-a-backup). Starting an older version on a database a newer one has changed can fail or lose data.
+
+`TESSERA_VERSION=latest` follows every new release on each `docker compose pull`, without a backup step in between. A fixed version is safer.
+
+The Tailscale image is pinned to one version in `compose.tailscale.yml`; a new bundle brings the newer one when the project moves to it.
+
+## Building from source
+
+To run your own build (for example with changes of your own), clone the repository and add `compose.build.yml` after your recipe in `.env`:
 
 ```sh
-git pull && docker compose up -d --build
+git clone https://github.com/tessera-notes/tessera-server.git
+cd tessera-server/deploy
+cp .env.example .env
 ```
 
-If the build says the Go version is too old, run `docker compose build --pull` and try again.
+```sh
+COMPOSE_FILE=compose.caddy.yml:compose.build.yml
+```
 
-The Tailscale image is pinned to one version in `compose.tailscale.yml`, so it changes only when that line does. `git pull` brings the newer version when the project moves to one.
+With automatic backups, add `compose.backup.build.yml` at the end too, so the backup container checks restores with the same build (this needs Compose 2.40 or newer):
+
+```sh
+COMPOSE_FILE=compose.caddy.yml:compose.backup.yml:compose.build.yml:compose.backup.build.yml
+```
+
+Then `docker compose up -d --build`. To upgrade, `git pull` and run it again. If the build says the Go version is too old, run `docker compose build --pull` first. Building needs a few hundred MB of free memory; on a very small machine, use the published image.
+
+## Troubleshooting
+
+- **Is it up?** Open `https://your-address/api/v1/health` in a browser. Logs: `docker compose logs server` (and `caddy` or `tailscale`). `docker compose ps` shows what is running.
+- **No certificate, or the browser warns** (recipe (a)): the DNS record must point at this machine and ports 80 and 443 must be reachable from the internet, including the provider's firewall. `docker compose logs caddy` says what failed. Let's Encrypt limits retries, so fix the cause before restarting again and again.
+- **"Port is already allocated"**: something else uses 80 or 443. Stop it, or use [recipe (c)](#c-behind-a-reverse-proxy-you-already-have) behind it.
+- **Lost the setup code**: see [First start](#first-start-create-the-admin-account).
+- **Someone cannot sign up**: in invite mode they need a sign-up code or a vault invite link from you. Codes work once and expire after 7 days; make a new one.
+- **Everyone is locked out after a few failed logins at once**: the server sees one address for everyone, so `TESSERA_TRUSTED_PROXIES` does not match your proxy (see recipe (c)), or IPv6 visitors arrive through a network without IPv6 (see recipe (a)).
+- **The app says the server was restored**: see [What people see after a restore](#what-people-see-after-a-restore).
+- **Backups fail**: the admin section shows the last error. Run the commands in step 7 of [Automatic backups](#automatic-backups) to see it as it happens.
 
 ## Good to know
 
 - **Stopping:** `docker compose down` stops everything and keeps your data. Adding `-v` deletes all of it, including Caddy's certificates and the Tailscale login.
-- **Switching recipes:** run `docker compose down`, change `COMPOSE_FILE`, then `docker compose up -d --build`. The server's data stays.
+- **Switching recipes:** run `docker compose down`, change `COMPOSE_FILE`, then `docker compose up -d`. The server's data stays.
 - **Is it up?** Open `https://your-address/api/v1/health` in a browser.
 - **Metrics:** off by default. If you set `TESSERA_METRICS`, **never publish that port**: it has no password. Keep it on the Docker network or on a private interface.
 - **Retention:** `TESSERA_RETENTION_DAYS` (default 30) is how long replaced file versions are kept, and `TESSERA_DELETED_RETENTION_DAYS` (default 90) how long a deleted note can still be restored. The second is never less than the first: the server does not start otherwise, and left unset it follows a first that is above 90. An admin can change both, and the admin's value then wins over the environment's. `TESSERA_RETENTION_SECONDS` is a test-only setting for automated tests that replaces both with seconds; the server warns when it is set. Never set it on a real server.

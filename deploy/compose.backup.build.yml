@@ -1,0 +1,10 @@
+# With compose.build.yml: the backup container takes the server built from
+# this checkout, instead of the published image, so both run the same build.
+
+services:
+  backup:
+    build:
+      args:
+        SERVER_IMAGE: tessera-server-source
+      additional_contexts:
+        tessera-server-source: service:server

@@ -1,0 +1,143 @@
+name: Release
+
+# On a version tag (v0.1.0, or v0.1.0-rc.1 for a trial): check, publish the
+# image for amd64 and arm64, try it, and make a draft release with the
+# deploy bundle for a person to publish. Trial tags never move "latest".
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/tessera-notes/tessera-server
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - id: v
+        name: The tag matches the server's version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          code="$(sed -n 's/.*Version = "\(.*\)".*/\1/p' internal/version/version.go)"
+          if [ "${tag%%-*}" != "$code" ]; then echo "Tag $GITHUB_REF_NAME does not match version $code"; exit 1; fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          case "$tag" in *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;; *) echo "prerelease=false" >> "$GITHUB_OUTPUT" ;; esac
+      - run: make check
+
+  image:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # Only the version tag here: "latest" moves after the smoke test passes.
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ needs.check.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=Tessera sync server
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+
+  smoke:
+    needs: [check, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: The published image runs, the recipes are valid, the backup container builds
+        working-directory: deploy
+        env:
+          TESSERA_VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -e
+          docker compose --env-file /dev/null -f compose.proxy.yml up -d
+          curl -fsS --retry 30 --retry-delay 1 --retry-all-errors http://127.0.0.1:8484/api/v1/health
+          echo
+          docker compose --env-file /dev/null -f compose.proxy.yml down -v
+          TESSERA_DOMAIN=sync.example.com docker compose --env-file /dev/null -f compose.caddy.yml config -q
+          TESSERA_DOMAIN=sync.example.com docker compose --env-file /dev/null -f compose.caddy.yml -f compose.caddy-ipv6.yml config -q
+          docker compose --env-file /dev/null -f compose.tailscale.yml config -q
+          docker build --build-arg SERVER_IMAGE="$IMAGE:$TESSERA_VERSION" -t tessera-backup-check backup
+
+  latest:
+    # A real release (not a trial) that passed the smoke test becomes "latest".
+    needs: [check, smoke]
+    if: needs.check.outputs.prerelease != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Point latest at this version
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:$VERSION"
+
+  release:
+    needs: [check, smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy bundle and draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          set -e
+          dir="tessera-server-deploy-$VERSION"
+          mkdir -p "$dir/deploy"
+          cp deploy/compose.*.yml deploy/Caddyfile deploy/tailscale-serve.json "$dir/deploy/"
+          # Building from source needs a git checkout, not this bundle.
+          rm "$dir/deploy/compose.build.yml" "$dir/deploy/compose.backup.build.yml"
+          cp -r deploy/backup "$dir/deploy/backup"
+          sed "s/^TESSERA_VERSION=.*/TESSERA_VERSION=$VERSION/" deploy/.env.example > "$dir/deploy/.env.example"
+          cp docs/self-hosting.md LICENSE CHANGELOG.md "$dir/"
+          tar -czf "$dir.tar.gz" "$dir"
+          sha256sum "$dir.tar.gz" > SHA256SUMS
+          base="${VERSION%%-*}"
+          awk -v v="## $base" 'index($0, v) == 1 { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          printf '\nImage: `%s:%s` (amd64, arm64). Setup: see self-hosting.md in the bundle.\n' "$IMAGE" "$VERSION" >> notes.md
+          if [ "$PRERELEASE" = "true" ]; then
+            gh release create "$GITHUB_REF_NAME" "$dir.tar.gz" SHA256SUMS --draft --prerelease --title "Tessera server $VERSION (trial)" --notes-file notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" "$dir.tar.gz" SHA256SUMS --draft --title "Tessera server $VERSION (public beta)" --notes-file notes.md
+          fi
